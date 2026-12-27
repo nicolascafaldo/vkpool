@@ -4,6 +4,7 @@
 #include "vkpool/transfer_engine.hpp"
 #include "vkpool/vkpool.h"
 
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -352,11 +353,114 @@ int cmd_daemon() {
         }
     };
 
+    auto resolve_state_dir = []() -> std::string {
+        if (const char* xr = std::getenv("XDG_RUNTIME_DIR"); xr && *xr) {
+            return std::string(xr) + "/vkpool";
+        }
+        if (const char* home = std::getenv("HOME"); home && *home) {
+            return std::string(home) + "/.local/state/vkpool";
+        }
+        return "/tmp/vkpool";
+    };
+
+    auto publish_status = [&]() {
+        namespace fs = std::filesystem;
+        const std::string state_dir = resolve_state_dir();
+        const std::string pids_dir = state_dir + "/pids";
+        std::error_code ec;
+        fs::create_directories(pids_dir, ec);
+
+        uint64_t total_vram = 0;
+        uint64_t total_host = 0;
+        uint64_t total_disp = 0;
+        uint64_t total_xfer = 0;
+        std::vector<std::string> pid_objs;
+
+        for (const auto& entry : fs::directory_iterator(pids_dir, ec)) {
+            if (!entry.is_regular_file()) continue;
+            const std::string fname = entry.path().filename().string();
+            if (fname.rfind("pid_", 0) != 0 || fname.size() <= 9 || fname.substr(fname.size() - 5) != ".json") {
+                continue;
+            }
+            const long p = std::strtol(fname.c_str() + 4, nullptr, 10);
+            if (p <= 0) continue;
+            if (kill(static_cast<pid_t>(p), 0) != 0 && errno == ESRCH) {
+                fs::remove(entry.path(), ec);
+                continue;
+            }
+            std::ifstream pf(entry.path());
+            if (!pf.is_open()) continue;
+            std::string body((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+            while (!body.empty() && (body.back() == '\n' || body.back() == '\r' || body.back() == ' ')) {
+                body.pop_back();
+            }
+            if (body.empty()) continue;
+            pid_objs.push_back(body);
+            auto u64 = [&](const char* k) -> uint64_t {
+                std::string s = read_json_scalar(body, k);
+                return s.empty() ? 0ULL : static_cast<uint64_t>(std::strtoull(s.c_str(), nullptr, 10));
+            };
+            total_vram += u64("vram_used");
+            total_host += u64("host_overflow_used");
+            total_disp += u64("dispatches");
+            total_xfer += u64("cross_gpu_transfers");
+        }
+
+        std::vector<int> temps;
+        for (int card = 0; card < 8; ++card) {
+            fs::path hw("/sys/class/drm/card" + std::to_string(card) + "/device/hwmon");
+            if (!fs::exists(hw, ec)) continue;
+            int t_c = -1;
+            for (const auto& hent : fs::directory_iterator(hw, ec)) {
+                fs::path tp = hent.path() / "temp1_input";
+                std::ifstream tf(tp);
+                long milli = 0;
+                if (tf.is_open() && (tf >> milli) && milli > 0) {
+                    t_c = static_cast<int>(milli / 1000L);
+                    break;
+                }
+            }
+            if (t_c >= 0) temps.push_back(t_c);
+        }
+
+        const std::string tmp_path = state_dir + "/status.json.tmp";
+        const std::string out_path = state_dir + "/status.json";
+        std::ofstream sf(tmp_path, std::ios::trunc);
+        if (!sf.is_open()) return;
+        sf << "{\n"
+           << "  \"ts\": " << static_cast<long long>(std::time(nullptr)) << ",\n"
+           << "  \"active_count\": " << pid_objs.size() << ",\n"
+           << "  \"total_vram_used\": " << total_vram << ",\n"
+           << "  \"total_host_overflow_used\": " << total_host << ",\n"
+           << "  \"total_dispatches\": " << total_disp << ",\n"
+           << "  \"cross_gpu_transfers\": " << total_xfer << ",\n"
+           << "  \"gpu_temps_c\": [";
+        for (size_t i = 0; i < temps.size(); ++i) {
+            if (i > 0) sf << ", ";
+            sf << temps[i];
+        }
+        sf << "],\n"
+           << "  \"active_pids\": [";
+        for (size_t i = 0; i < pid_objs.size(); ++i) {
+            if (i > 0) sf << ", ";
+            sf << pid_objs[i];
+        }
+        sf << "]\n}\n";
+        sf.close();
+        fs::rename(tmp_path, out_path, ec);
+    };
+
     apply_cfg();
+    publish_status();
+    int tick = 0;
     while (!g_serve_stop) {
         if (g_serve_reload) {
             g_serve_reload = 0;
             apply_cfg();
+        }
+        if (++tick >= 7) {
+            tick = 0;
+            publish_status();
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }

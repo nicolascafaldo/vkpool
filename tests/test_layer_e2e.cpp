@@ -2,11 +2,13 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #define VKPOOL_CHECK(cond)                                                            \
@@ -793,8 +795,63 @@ int main() {
     free_buf(device, w2);
     free_buf(device, w1);
 
+    // Verify per-PID telemetry file exists while device is live
+    std::string pid_file;
+    if (const char* xr = std::getenv("XDG_RUNTIME_DIR"); xr && *xr) {
+        pid_file = std::string(xr) + "/vkpool/pids/pid_" + std::to_string(static_cast<long long>(getpid())) + ".json";
+    } else if (const char* hm = std::getenv("HOME"); hm && *hm) {
+        pid_file = std::string(hm) + "/.local/state/vkpool/pids/pid_" + std::to_string(static_cast<long long>(getpid())) + ".json";
+    } else {
+        pid_file = "/tmp/vkpool/pids/pid_" + std::to_string(static_cast<long long>(getpid())) + ".json";
+    }
+    {
+        std::ifstream pf(pid_file);
+        VKPOOL_CHECK(pf.is_open());
+    }
+
     vkDestroyDevice(device, nullptr);
+    {
+        std::ifstream pf_after(pid_file);
+        VKPOOL_CHECK(!pf_after.is_open());
+    }
     vkDestroyInstance(instance, nullptr);
+
+    // Verify per-app profile matching from VKPOOL_CONFIG
+    {
+        const std::string tmp_cfg = "/tmp/vkpool_e2e_profile_" + std::to_string(static_cast<long long>(getpid())) + ".json";
+        {
+            std::ofstream cf(tmp_cfg);
+            VKPOOL_CHECK(cf.is_open());
+            cf << "{\n"
+               << "  \"enabled\": true,\n"
+               << "  \"mode\": \"all\",\n"
+               << "  \"profiles\": {\n"
+               << "    \"*test_layer_e2e*\": {\n"
+               << "      \"watermark\": \"0.77\",\n"
+               << "      \"host_reserve_mb\": \"1024\",\n"
+               << "      \"host_overflow\": true,\n"
+               << "      \"env\": { \"VKPOOL_PROFILE_E2E_OK\": \"1\" }\n"
+               << "    }\n"
+               << "  }\n"
+               << "}\n";
+        }
+        setenv("VKPOOL_CONFIG", tmp_cfg.c_str(), 1);
+        unsetenv("VKPOOL_PROFILE_E2E_OK");
+
+        VkApplicationInfo p_ai{};
+        p_ai.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        p_ai.pApplicationName = "test_layer_e2e_profile";
+        p_ai.apiVersion = VK_API_VERSION_1_2;
+        VkInstanceCreateInfo p_ici{};
+        p_ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        p_ici.pApplicationInfo = &p_ai;
+        VkInstance p_inst = VK_NULL_HANDLE;
+        VKPOOL_CHECK(vkCreateInstance(&p_ici, nullptr, &p_inst) == VK_SUCCESS);
+        const char* pval = std::getenv("VKPOOL_PROFILE_E2E_OK");
+        VKPOOL_CHECK(pval != nullptr && std::strcmp(pval, "1") == 0);
+        vkDestroyInstance(p_inst, nullptr);
+        std::remove(tmp_cfg.c_str());
+    }
 
     std::cout << "[PASS] test_layer_e2e (unmodified Vulkan 2-layer SPIR-V compute across GPU 0 + GPU 1!)\n";
     return 0;

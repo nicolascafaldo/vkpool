@@ -151,9 +151,12 @@ class VkPoolGui(tk.Tk):
         ttk.Button(ctrl, text="Refresh", command=self.refresh_status).pack(side=tk.RIGHT, padx=3)
 
         self.layer_status_lbl = ttk.Label(self.tab_overview, text="")
-        self.layer_status_lbl.pack(anchor=tk.W, pady=(2, 8))
+        self.layer_status_lbl.pack(anchor=tk.W, pady=(2, 4))
 
-        ttk.Label(self.tab_overview, text="Detected Vulkan Pool Devices (vkpool-cli info):").pack(anchor=tk.W)
+        self.telemetry_lbl = ttk.Label(self.tab_overview, text="Live Telemetry: waiting for vkpoold status.json...")
+        self.telemetry_lbl.pack(anchor=tk.W, pady=(0, 8))
+
+        ttk.Label(self.tab_overview, text="Detected Vulkan Pool Devices (vkpool-cli info) & Active Processes:").pack(anchor=tk.W)
         self.gpu_info_box = scrolledtext.ScrolledText(
             self.tab_overview, height=18, bg="#111318", fg="#dce1ea", font=("Monospace", 10)
         )
@@ -164,6 +167,13 @@ class VkPoolGui(tk.Tk):
         if rc != 0:
             messagebox.showwarning("systemctl", f"systemctl --user {action} vkpool.service:\n{out}")
         self.refresh_status()
+
+    @staticmethod
+    def _resolve_status_path() -> Path:
+        xr = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        if xr:
+            return Path(xr) / "vkpool" / "status.json"
+        return Path.home() / ".local" / "state" / "vkpool" / "status.json"
 
     def refresh_status(self) -> None:
         _, active = run_cmd(["systemctl", "--user", "is-active", "vkpool.service"])
@@ -179,11 +189,48 @@ class VkPoolGui(tk.Tk):
             )
         )
 
+        status_data: dict = {}
+        spath = self._resolve_status_path()
+        if spath.exists():
+            try:
+                status_data = json.loads(spath.read_text(encoding="utf-8"))
+            except Exception:
+                status_data = {}
+
+        if status_data:
+            vram_mb = status_data.get("total_vram_used", 0) / (1024.0 * 1024.0)
+            host_mb = status_data.get("total_host_overflow_used", 0) / (1024.0 * 1024.0)
+            temps = status_data.get("gpu_temps_c", [])
+            temps_str = ", ".join(f"{t}C" for t in temps) if temps else "n/a"
+            self.telemetry_lbl.configure(
+                text=(
+                    f"Live Telemetry: Active PIDs: {status_data.get('active_count', 0)}  |  "
+                    f"VRAM Used: {vram_mb:.1f} MiB  |  Host Overflow: {host_mb:.1f} MiB  |  "
+                    f"Dispatches: {status_data.get('total_dispatches', 0)}  |  "
+                    f"Cross-GPU Xfers: {status_data.get('cross_gpu_transfers', 0)}  |  Temps: {temps_str}"
+                )
+            )
+        else:
+            self.telemetry_lbl.configure(text="Live Telemetry: no active status.json (start vkpool.service)")
+
         cli = shutil.which("vkpool-cli") or str(Path.home() / ".local" / "bin" / "vkpool-cli")
         _, info_out = run_cmd([cli, "info"])
+        pids = status_data.get("active_pids", []) if status_data else []
+        pid_lines = ""
+        if pids:
+            pid_lines = "\n--- Active vkpool Processes ---\n"
+            for p in pids:
+                pv = p.get("vram_used", 0) / (1024.0 * 1024.0)
+                ph = p.get("host_overflow_used", 0) / (1024.0 * 1024.0)
+                pid_lines += (
+                    f"PID {p.get('pid')} ({p.get('app', 'unknown')}): "
+                    f"VRAM={pv:.1f} MiB, HostOverflow={ph:.1f} MiB, "
+                    f"Dispatches={p.get('dispatches', 0)}, Xfers={p.get('cross_gpu_transfers', 0)}\n"
+                )
+
         self.gpu_info_box.configure(state=tk.NORMAL)
         self.gpu_info_box.delete("1.0", tk.END)
-        self.gpu_info_box.insert(tk.END, info_out + "\n")
+        self.gpu_info_box.insert(tk.END, info_out + "\n" + pid_lines)
         self.gpu_info_box.configure(state=tk.DISABLED)
 
     # ------------------------------------------------------------------
@@ -242,7 +289,100 @@ class VkPoolGui(tk.Tk):
 
         foot = ttk.Frame(self.tab_apps)
         foot.pack(fill=tk.X, pady=(10, 0))
+        ttk.Button(foot, text="Per-App Profiles...", command=self._open_profiles_dialog).pack(side=tk.LEFT)
         ttk.Button(foot, text="Save & Apply Rules", command=self.save_and_reload).pack(side=tk.RIGHT)
+
+    def _open_profiles_dialog(self) -> None:
+        profiles = self.cfg.setdefault("profiles", {})
+        win = tk.Toplevel(self)
+        win.title("Per-App Profiles")
+        win.geometry("620x420")
+        win.configure(bg="#181a20")
+
+        body = ttk.Frame(win, padding=10)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        left = ttk.Frame(body)
+        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=False, padx=(0, 8))
+        ttk.Label(left, text="App Patterns:").pack(anchor=tk.W)
+        lb = tk.Listbox(left, width=22, bg="#111318", fg="#dce1ea", selectmode=tk.SINGLE)
+        lb.pack(fill=tk.BOTH, expand=True, pady=4)
+        for k in profiles:
+            lb.insert(tk.END, k)
+
+        right = ttk.Frame(body)
+        right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        pat_var = tk.StringVar()
+        wm_var = tk.StringVar(value="0.90")
+        res_var = tk.StringVar(value="2048")
+        ho_var = tk.BooleanVar(value=True)
+        env_var = tk.StringVar()
+
+        ttk.Label(right, text="Pattern (glob, e.g. *blender*):").pack(anchor=tk.W)
+        ttk.Entry(right, textvariable=pat_var).pack(fill=tk.X, pady=(2, 6))
+        ttk.Label(right, text="VRAM Watermark (0.50 - 0.98):").pack(anchor=tk.W)
+        ttk.Entry(right, textvariable=wm_var).pack(fill=tk.X, pady=(2, 6))
+        ttk.Label(right, text="Host RAM Reserve (MiB):").pack(anchor=tk.W)
+        ttk.Entry(right, textvariable=res_var).pack(fill=tk.X, pady=(2, 6))
+        ttk.Checkbutton(right, text="Enable Host Overflow", variable=ho_var).pack(anchor=tk.W, pady=(2, 6))
+        ttk.Label(right, text="Extra Env (KEY=VAL, comma-separated):").pack(anchor=tk.W)
+        ttk.Entry(right, textvariable=env_var).pack(fill=tk.X, pady=(2, 8))
+
+        def on_select(_evt=None) -> None:
+            sel = lb.curselection()
+            if not sel:
+                return
+            k = lb.get(sel[0])
+            p = profiles.get(k, {})
+            pat_var.set(k)
+            wm_var.set(str(p.get("watermark", "0.90")))
+            res_var.set(str(p.get("host_reserve_mb", "2048")))
+            ho_var.set(bool(p.get("host_overflow", True)))
+            env_map = p.get("env", {}) if isinstance(p.get("env"), dict) else {}
+            env_var.set(", ".join(f"{ek}={ev}" for ek, ev in env_map.items()))
+
+        lb.bind("<<ListboxSelect>>", on_select)
+
+        def save_prof() -> None:
+            pat = pat_var.get().strip()
+            if not pat:
+                messagebox.showerror("Invalid Profile", "Pattern cannot be empty.", parent=win)
+                return
+            env_map: dict[str, str] = {}
+            for pair in env_var.get().split(","):
+                pair = pair.strip()
+                if "=" in pair:
+                    ek, ev = pair.split("=", 1)
+                    if ek.strip():
+                        env_map[ek.strip()] = ev.strip()
+            try:
+                wm_val = float(wm_var.get().strip() or "0.90")
+                res_val = int(res_var.get().strip() or "2048")
+            except ValueError:
+                messagebox.showerror("Invalid Profile", "Watermark must be float and Reserve must be int.", parent=win)
+                return
+            profiles[pat] = {
+                "watermark": wm_val,
+                "host_reserve_mb": res_val,
+                "host_overflow": bool(ho_var.get()),
+                "env": env_map,
+            }
+            if pat not in lb.get(0, tk.END):
+                lb.insert(tk.END, pat)
+
+        def del_prof() -> None:
+            sel = lb.curselection()
+            if not sel:
+                return
+            k = lb.get(sel[0])
+            profiles.pop(k, None)
+            lb.delete(sel[0])
+
+        btns = ttk.Frame(right)
+        btns.pack(fill=tk.X, pady=(6, 0))
+        ttk.Button(btns, text="Save Profile", command=save_prof).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(btns, text="Delete", command=del_prof).pack(side=tk.LEFT)
+        ttk.Button(btns, text="Close", command=win.destroy).pack(side=tk.RIGHT)
 
     def _add_app(self, lb: tk.Listbox, entry: ttk.Entry) -> None:
         val = entry.get().strip()

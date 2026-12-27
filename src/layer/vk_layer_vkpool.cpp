@@ -8,12 +8,16 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -218,7 +222,9 @@ struct PooledBufferRecord {
     VkDeviceSize bound_offset = 0;
     bool bound = false;
     bool is_host_visible = false;
+    bool is_host_overflow = false;
     bool uses_bda = false;
+    uint64_t access_count = 0;
     /** Opt 1: Persistent shadow buffers cached per peer GPU index (1..N-1). */
     std::unordered_map<uint32_t, ShadowCopy> shadows;
 };
@@ -362,6 +368,10 @@ struct DeviceState {
 
     uint32_t member_count = 1;
     bool primary_has_memory_priority = false;
+    std::atomic<uint64_t> total_dispatches{0};
+    std::atomic<uint64_t> cross_gpu_transfers{0};
+    std::atomic<int64_t> last_telemetry_ms{0};
+    std::string pid_telemetry_path;
 
     std::unique_ptr<vkpool::DeviceManager> secondary_mgr;
     std::unique_ptr<vkpool::TransferEngine> secondary_transfer;
@@ -787,6 +797,7 @@ VkResult copy_primary_to_secondary(
     VkDeviceSize size
 ) {
     if (size == 0) return VK_SUCCESS;
+    dstate->cross_gpu_transfers.fetch_add(1, std::memory_order_relaxed);
     if (src_rec.is_host_visible && src_rec.bound_memory != VK_NULL_HANDLE) {
         void* mapped = nullptr;
         VkResult res = dstate->next.MapMemory(
@@ -1274,8 +1285,22 @@ PreparedDispatch plan_recorded_dispatch(DeviceState* dstate, const RecordedOp& o
     bool any_bda = false;
     bool all_gpu0_valid = true;
 
+    const bool auto_promote = (dstate->member_count > 1 && read_env_u32("VKPOOL_AUTO_PROMOTE", 1) != 0);
+    auto pick_promote_device = [&](VkDeviceSize sz) -> int32_t {
+        if (!auto_promote || !dstate->planner || !dstate->instance_state) return 0;
+        for (uint32_t k = 1; k < dstate->member_count; ++k) {
+            const uint64_t cap = static_cast<uint64_t>(
+                static_cast<double>(dstate->instance_state->members[k].vram_bytes) * 0.90
+            );
+            if (dstate->planner->used_vram(k) + sz <= cap) {
+                return static_cast<int32_t>(k);
+            }
+        }
+        return 0;
+    };
+
     {
-        std::shared_lock<std::shared_mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         for (uint32_t s = 0; s < op.bound_sets.size(); ++s) {
             auto dsit = dstate->desc_sets.find(reinterpret_cast<uint64_t>(op.bound_sets[s]));
             if (dsit == dstate->desc_sets.end()) continue;
@@ -1283,7 +1308,8 @@ PreparedDispatch plan_recorded_dispatch(DeviceState* dstate, const RecordedOp& o
             for (const auto& [binding_idx, binfo] : dsit->second.bindings) {
                 auto bit = dstate->buffers.find(reinterpret_cast<uint64_t>(binfo.buffer));
                 if (bit == dstate->buffers.end()) continue;
-                const auto& brec = bit->second;
+                auto& brec = bit->second;
+                ++brec.access_count;
                 if (brec.uses_bda) any_bda = true;
                 if (brec.owner_device > 0 || brec.latest_valid_device > 0) all_gpu0_valid = false;
                 const VkDeviceSize eff = (binfo.range == VK_WHOLE_SIZE)
@@ -1300,9 +1326,18 @@ PreparedDispatch plan_recorded_dispatch(DeviceState* dstate, const RecordedOp& o
                 bo.is_pinned_weight = is_weight;
                 pd.bound_ops.push_back(bo);
 
+                int32_t home = static_cast<int32_t>(brec.latest_valid_device);
+                if (brec.is_host_overflow && !brec.uses_bda && home == 0 && brec.access_count >= 4) {
+                    const int32_t promo_dev = pick_promote_device(brec.create_info.size);
+                    if (promo_dev > 0) {
+                        home = promo_dev;
+                        all_gpu0_valid = false;
+                    }
+                }
+
                 vkpool::DispatchOperand dop{};
                 dop.buffer_id = pd.bound_ops.size();
-                dop.home_device = static_cast<int32_t>(brec.latest_valid_device);
+                dop.home_device = home;
                 dop.size_bytes = static_cast<size_t>(eff);
                 dop.is_pinned_weight = is_weight;
                 dop.hint = is_weight ? VKPOOL_HINT_WEIGHT_PINNED : VKPOOL_HINT_ACTIVATION;
@@ -1313,7 +1348,8 @@ PreparedDispatch plan_recorded_dispatch(DeviceState* dstate, const RecordedOp& o
         for (const auto& [binding_idx, binfo] : op.pushed_bindings) {
             auto bit = dstate->buffers.find(reinterpret_cast<uint64_t>(binfo.buffer));
             if (bit == dstate->buffers.end()) continue;
-            const auto& brec = bit->second;
+            auto& brec = bit->second;
+            ++brec.access_count;
             if (brec.uses_bda) any_bda = true;
             if (brec.owner_device > 0 || brec.latest_valid_device > 0) all_gpu0_valid = false;
             const VkDeviceSize eff = (binfo.range == VK_WHOLE_SIZE)
@@ -1330,9 +1366,18 @@ PreparedDispatch plan_recorded_dispatch(DeviceState* dstate, const RecordedOp& o
             bo.is_pinned_weight = is_weight;
             pd.bound_ops.push_back(bo);
 
+            int32_t home = static_cast<int32_t>(brec.latest_valid_device);
+            if (brec.is_host_overflow && !brec.uses_bda && home == 0 && brec.access_count >= 4) {
+                const int32_t promo_dev = pick_promote_device(brec.create_info.size);
+                if (promo_dev > 0) {
+                    home = promo_dev;
+                    all_gpu0_valid = false;
+                }
+            }
+
             vkpool::DispatchOperand dop{};
             dop.buffer_id = pd.bound_ops.size();
-            dop.home_device = static_cast<int32_t>(brec.latest_valid_device);
+            dop.home_device = home;
             dop.size_bytes = static_cast<size_t>(eff);
             dop.is_pinned_weight = is_weight;
             dop.hint = is_weight ? VKPOOL_HINT_WEIGHT_PINNED : VKPOOL_HINT_ACTIVATION;
@@ -1920,6 +1965,113 @@ static std::string json_extract_scalar(const std::string& json, const std::strin
     return val;
 }
 
+static void ensure_dir_recursive(const std::string& path) {
+    if (path.empty()) return;
+    std::string cur;
+    for (size_t i = 0; i < path.size(); ++i) {
+        cur.push_back(path[i]);
+        if (path[i] == '/' && cur.size() > 1) {
+            mkdir(cur.c_str(), 0755);
+        }
+    }
+    mkdir(path.c_str(), 0755);
+}
+
+static std::string resolve_vkpool_state_dir() {
+    if (const char* xr = std::getenv("XDG_RUNTIME_DIR"); xr && *xr) {
+        return std::string(xr) + "/vkpool";
+    }
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        return std::string(home) + "/.local/state/vkpool";
+    }
+    return "/tmp/vkpool";
+}
+
+static std::string get_process_short_name() {
+    std::ifstream cf("/proc/self/comm");
+    std::string comm;
+    if (cf.is_open()) {
+        std::getline(cf, comm);
+        while (!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) comm.pop_back();
+    }
+    return comm.empty() ? "unknown" : comm;
+}
+
+static uint64_t read_other_pids_vram_used() {
+    const std::string pids_dir = resolve_vkpool_state_dir() + "/pids";
+    DIR* dir = opendir(pids_dir.c_str());
+    if (!dir) return 0;
+    const pid_t self_pid = getpid();
+    uint64_t total = 0;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (std::strncmp(ent->d_name, "pid_", 4) != 0) continue;
+        char* end = nullptr;
+        long p = std::strtol(ent->d_name + 4, &end, 10);
+        if (p <= 0 || !end || std::strcmp(end, ".json") != 0) continue;
+        const pid_t other = static_cast<pid_t>(p);
+        if (other == self_pid) continue;
+        const std::string fpath = pids_dir + "/" + ent->d_name;
+        if (kill(other, 0) != 0 && errno == ESRCH) {
+            std::remove(fpath.c_str());
+            continue;
+        }
+        std::ifstream f(fpath);
+        if (!f.is_open()) continue;
+        std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const std::string v = json_extract_scalar(content, "vram_used");
+        if (!v.empty()) {
+            total += static_cast<uint64_t>(std::strtoull(v.c_str(), nullptr, 10));
+        }
+    }
+    closedir(dir);
+    return total;
+}
+
+static void write_pid_telemetry(DeviceState* dstate, bool force) {
+    if (!dstate || dstate->pid_telemetry_path.empty()) return;
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
+    if (!force) {
+        int64_t prev = dstate->last_telemetry_ms.load(std::memory_order_relaxed);
+        if (now_ms - prev < 500) return;
+        if (!dstate->last_telemetry_ms.compare_exchange_strong(prev, now_ms, std::memory_order_relaxed)) {
+            return;
+        }
+    } else {
+        dstate->last_telemetry_ms.store(now_ms, std::memory_order_relaxed);
+    }
+
+    const uint64_t vram_used = dstate->planner ? dstate->planner->total_used_vram() : 0;
+    const uint64_t host_used = dstate->planner ? dstate->planner->host_overflow_used() : 0;
+    const uint64_t dispatches = dstate->total_dispatches.load(std::memory_order_relaxed);
+    const uint64_t transfers = dstate->cross_gpu_transfers.load(std::memory_order_relaxed);
+    const long long wall_s = static_cast<long long>(std::time(nullptr));
+
+    std::string app = get_process_short_name();
+    for (char& c : app) {
+        if (c == '"' || c == '\\') c = '_';
+    }
+    const std::string tmp_path = dstate->pid_telemetry_path + ".tmp";
+    FILE* f = std::fopen(tmp_path.c_str(), "w");
+    if (!f) return;
+    std::fprintf(
+        f,
+        "{\"pid\":%lld,\"app\":\"%s\",\"vram_used\":%llu,\"host_overflow_used\":%llu,"
+        "\"dispatches\":%llu,\"cross_gpu_transfers\":%llu,\"ts\":%lld}\n",
+        static_cast<long long>(getpid()),
+        app.c_str(),
+        static_cast<unsigned long long>(vram_used),
+        static_cast<unsigned long long>(host_used),
+        static_cast<unsigned long long>(dispatches),
+        static_cast<unsigned long long>(transfers),
+        wall_s
+    );
+    std::fclose(f);
+    std::rename(tmp_path.c_str(), dstate->pid_telemetry_path.c_str());
+}
+
 static std::vector<std::string> json_extract_string_array(const std::string& json, const std::string& key) {
     std::vector<std::string> out;
     const std::string pat = "\"" + key + "\"";
@@ -2085,6 +2237,91 @@ static bool apply_layer_config_and_check_bypass() {
     auto set_default_env = [&](const char* env_name, const std::string& val) {
         if (!val.empty()) setenv(env_name, val.c_str(), 0);
     };
+
+    auto apply_matching_profile = [&]() {
+        const size_t ppos = json.find("\"profiles\"");
+        if (ppos == std::string::npos) return;
+        size_t lb = json.find('{', ppos + 10);
+        if (lb == std::string::npos) return;
+        auto find_matching_brace = [&](size_t open_pos) -> size_t {
+            int depth = 0;
+            bool in_str = false;
+            bool esc = false;
+            for (size_t i = open_pos; i < json.size(); ++i) {
+                char c = json[i];
+                if (esc) { esc = false; continue; }
+                if (c == '\\' && in_str) { esc = true; continue; }
+                if (c == '"') { in_str = !in_str; continue; }
+                if (in_str) continue;
+                if (c == '{') ++depth;
+                else if (c == '}' && --depth == 0) return i;
+            }
+            return std::string::npos;
+        };
+        const size_t rb = find_matching_brace(lb);
+        if (rb == std::string::npos) return;
+
+        size_t cur = lb + 1;
+        while (cur < rb) {
+            size_t q1 = json.find('"', cur);
+            if (q1 == std::string::npos || q1 >= rb) break;
+            size_t q2 = json.find('"', q1 + 1);
+            if (q2 == std::string::npos || q2 >= rb) break;
+            std::string pattern = json.substr(q1 + 1, q2 - q1 - 1);
+            size_t obj_open = json.find('{', q2 + 1);
+            if (obj_open == std::string::npos || obj_open >= rb) break;
+            size_t obj_close = find_matching_brace(obj_open);
+            if (obj_close == std::string::npos || obj_close > rb) break;
+            cur = obj_close + 1;
+
+            if (!matches_app_list({pattern}, comm, exe_path, exe_base, cmdline_joined)) continue;
+            const std::string pjson = json.substr(obj_open, obj_close - obj_open + 1);
+            set_default_env("VKPOOL_WATERMARK", json_extract_scalar(pjson, "watermark"));
+            set_default_env("VKPOOL_HOST_RESERVE_MB", json_extract_scalar(pjson, "host_reserve_mb"));
+            const std::string pho = json_extract_scalar(pjson, "host_overflow");
+            if (pho == "true" || pho == "1") set_default_env("VKPOOL_HOST_OVERFLOW", "1");
+            else if (pho == "false" || pho == "0") set_default_env("VKPOOL_HOST_OVERFLOW", "0");
+
+            const size_t epos = pjson.find("\"env\"");
+            if (epos != std::string::npos) {
+                size_t elb = pjson.find('{', epos + 5);
+                if (elb != std::string::npos) {
+                    int edepth = 0;
+                    bool estr = false, eesc = false;
+                    size_t erb = std::string::npos;
+                    for (size_t i = elb; i < pjson.size(); ++i) {
+                        char c = pjson[i];
+                        if (eesc) { eesc = false; continue; }
+                        if (c == '\\' && estr) { eesc = true; continue; }
+                        if (c == '"') { estr = !estr; continue; }
+                        if (estr) continue;
+                        if (c == '{') ++edepth;
+                        else if (c == '}' && --edepth == 0) { erb = i; break; }
+                    }
+                    if (erb != std::string::npos) {
+                        size_t ec = elb + 1;
+                        while (ec < erb) {
+                            size_t k1 = pjson.find('"', ec);
+                            if (k1 == std::string::npos || k1 >= erb) break;
+                            size_t k2 = pjson.find('"', k1 + 1);
+                            if (k2 == std::string::npos || k2 >= erb) break;
+                            size_t v1 = pjson.find('"', k2 + 1);
+                            if (v1 == std::string::npos || v1 >= erb) break;
+                            size_t v2 = pjson.find('"', v1 + 1);
+                            if (v2 == std::string::npos || v2 >= erb) break;
+                            std::string ek = pjson.substr(k1 + 1, k2 - k1 - 1);
+                            std::string ev = pjson.substr(v1 + 1, v2 - v1 - 1);
+                            set_default_env(ek.c_str(), ev);
+                            ec = v2 + 1;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    };
+    if (!bypass) apply_matching_profile();
+
     const std::string wm = json_extract_scalar(json, "watermark");
     const std::string ho = json_extract_scalar(json, "host_overflow");
     const std::string mp = json_extract_scalar(json, "memory_priority");
@@ -2659,25 +2896,70 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateDevice(
     }
 #undef LOAD_DEV_FN
 
+    auto query_drm_temp_c = [](uint32_t card_idx) -> int {
+        std::string hwmon_base = "/sys/class/drm/card" + std::to_string(card_idx) + "/device/hwmon";
+        DIR* dir = opendir(hwmon_base.c_str());
+        if (!dir) return -1;
+        int temp_c = -1;
+        struct dirent* ent = nullptr;
+        while ((ent = readdir(dir)) != nullptr) {
+            if (ent->d_name[0] == '.') continue;
+            std::string tpath = hwmon_base + "/" + ent->d_name + "/temp1_input";
+            FILE* tf = std::fopen(tpath.c_str(), "r");
+            if (tf) {
+                long milli = 0;
+                if (std::fscanf(tf, "%ld", &milli) == 1 && milli > 0) {
+                    temp_c = static_cast<int>(milli / 1000L);
+                }
+                std::fclose(tf);
+                if (temp_c >= 0) break;
+            }
+        }
+        closedir(dir);
+        return temp_c;
+    };
+
     dstate->member_count = static_cast<uint32_t>(std::max<size_t>(1, inst->members.size()));
     std::vector<vkpool::PlacementPlanner::DeviceBudget> budgets;
     budgets.reserve(dstate->member_count);
+    const int throttle_c = static_cast<int>(read_env_u32("VKPOOL_THERMAL_THROTTLE_C", 85));
+    bool any_hot_gpu = false;
     for (uint32_t i = 0; i < dstate->member_count; ++i) {
         vkpool::PlacementPlanner::DeviceBudget b{};
         b.device_index = i;
         b.total_vram_bytes = inst->members[i].vram_bytes;
         b.used_vram_bytes = 0;
         b.max_allocation_bytes = b.total_vram_bytes;
+        const int t_c = query_drm_temp_c(i);
+        if (t_c >= throttle_c) {
+            // Reduce effective budget headroom on thermally throttling GPU
+            b.total_vram_bytes = b.total_vram_bytes / 2;
+            any_hot_gpu = true;
+        }
         budgets.push_back(b);
+    }
+
+    const uint64_t other_vram = read_other_pids_vram_used();
+    if (!budgets.empty() && other_vram > 0) {
+        budgets[0].total_vram_bytes = (budgets[0].total_vram_bytes > other_vram)
+            ? (budgets[0].total_vram_bytes - other_vram)
+            : 0;
     }
 
     dstate->planner = std::make_unique<vkpool::PlacementPlanner>(
         std::move(budgets),
-        VKPOOL_PLACE_SEQUENTIAL_WATERMARK,
+        any_hot_gpu ? VKPOOL_PLACE_LEAST_USED : VKPOOL_PLACE_SEQUENTIAL_WATERMARK,
         read_env_float("VKPOOL_WATERMARK", 0.90f),
         true,
         0
     );
+
+    {
+        const std::string pids_dir = resolve_vkpool_state_dir() + "/pids";
+        ensure_dir_recursive(pids_dir);
+        dstate->pid_telemetry_path = pids_dir + "/pid_" + std::to_string(static_cast<long long>(getpid())) + ".json";
+        write_pid_telemetry(dstate.get(), true);
+    }
 
     {
         std::lock_guard<std::mutex> lock(g_global_mutex);
@@ -2701,6 +2983,9 @@ VKAPI_ATTR void VKAPI_CALL vkpool_DestroyDevice(
         }
     }
     if (!dstate) return;
+    if (!dstate->pid_telemetry_path.empty()) {
+        std::remove(dstate->pid_telemetry_path.c_str());
+    }
 
     // Clean up cached mirrored pipelines & persistent shadows on secondary GPUs
     if (dstate->secondary_mgr) {
@@ -3198,6 +3483,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_BindBufferMemory(
     uint32_t mem_owner = 0;
     VkDeviceMemory real_mem = memory;
     bool is_host_vis = false;
+    bool is_host_ovf = false;
     VkBufferCreateInfo bci{};
     bool found_buf = false;
 
@@ -3208,6 +3494,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_BindBufferMemory(
             mem_owner = mit->second->owner_device;
             real_mem = mit->second->real_memory;
             is_host_vis = mit->second->is_host_visible;
+            is_host_ovf = mit->second->is_host_overflow;
         }
         auto bit = dstate->buffers.find(reinterpret_cast<uint64_t>(buffer));
         if (bit != dstate->buffers.end()) {
@@ -3225,6 +3512,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_BindBufferMemory(
                 bit->second.bound_memory = real_mem;
                 bit->second.bound_offset = memoryOffset;
                 bit->second.is_host_visible = is_host_vis;
+                bit->second.is_host_overflow = is_host_ovf;
                 bit->second.latest_valid_device = 0;
                 bit->second.bound = true;
             }
@@ -4472,6 +4760,7 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdDispatch(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return;
+    dstate->total_dispatches.fetch_add(1, std::memory_order_relaxed);
     bool forward = true;
     {
         std::lock_guard<std::mutex> lock(dstate->cmd_mu);
@@ -4913,6 +5202,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_QueueSubmit(
 ) {
     DeviceState* dstate = get_device_state(queue);
     if (!dstate) return VK_ERROR_INITIALIZATION_FAILED;
+    write_pid_telemetry(dstate, false);
 
     bool any_cross_gpu = false;
     {
@@ -5013,6 +5303,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_QueueSubmit2(
 ) {
     DeviceState* dstate = get_device_state(queue);
     if (!dstate) return VK_ERROR_INITIALIZATION_FAILED;
+    write_pid_telemetry(dstate, false);
 
     bool any_cross_gpu = false;
     {
