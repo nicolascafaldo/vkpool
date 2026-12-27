@@ -1,6 +1,7 @@
 #include "vkpool/tiered_prefetcher.hpp"
 
 #include <cstring>
+#include <sys/mman.h>
 
 namespace vkpool {
 
@@ -43,8 +44,16 @@ vkpool_result_t TieredPrefetcher::register_expert(
 
     ExpertEntry entry{};
     entry.id = expert_id;
-    entry.ram_backing.resize(size_bytes);
-    std::memcpy(entry.ram_backing.data(), host_data, size_bytes);
+    entry.size_bytes = size_bytes;
+    const size_t aligned_sz = (size_bytes + 4095ULL) & ~4095ULL;
+    entry.ram_backing.reset(static_cast<uint8_t*>(std::aligned_alloc(4096, aligned_sz)));
+    if (!entry.ram_backing) return VKPOOL_ERR_OOM;
+#ifdef MADV_HUGEPAGE
+    if (aligned_sz >= 2ULL * 1024ULL * 1024ULL) {
+        (void)madvise(entry.ram_backing.get(), aligned_sz, MADV_HUGEPAGE);
+    }
+#endif
+    std::memcpy(entry.ram_backing.get(), host_data, size_bytes);
     entry.pinned = pinned;
 
     experts_[expert_id] = std::move(entry);
@@ -111,7 +120,7 @@ void TieredPrefetcher::evict_until_fits_locked(size_t needed_bytes) {
         if (victim.vram_buf != 0) {
             vkpool_buffer_free(ctx_, victim.vram_buf);
             victim.vram_buf = 0;
-            const size_t sz = victim.ram_backing.size();
+            const size_t sz = victim.size_bytes;
             vram_used_ = (vram_used_ >= sz) ? (vram_used_ - sz) : 0;
             ++stats_.evictions;
         }
@@ -128,14 +137,14 @@ vkpool_result_t TieredPrefetcher::ensure_loaded_locked(
     if (it == experts_.end()) return VKPOOL_ERR_NOT_FOUND;
     if (it->second.vram_buf != 0) return VKPOOL_OK;
 
-    const size_t sz = it->second.ram_backing.size();
+    const size_t sz = it->second.size_bytes;
     if (sz > vram_budget_) return VKPOOL_ERR_OOM;
 
     evict_until_fits_locked(sz);
     it->second.loading = true;
 
     // Copy pointer/size; ram_backing is immutable after registration
-    const void* src_ptr = it->second.ram_backing.data();
+    const void* src_ptr = it->second.ram_backing.get();
     lock.unlock();
 
     vkpool_buffer_id_t buf = 0;

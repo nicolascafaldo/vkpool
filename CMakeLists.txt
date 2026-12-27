@@ -9,9 +9,17 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(VKPOOL_BUILD_LAYER "Build transparent Vulkan Virtual-Device Layer (libVkLayer_vkpool.so)" ON)
 option(VKPOOL_BUILD_CLI "Build standalone vkpool-cli runner and diagnostic tool" ON)
 option(VKPOOL_BUILD_TESTS "Build unit and Vulkan integration tests" ON)
+option(VKPOOL_ENABLE_LTO "Enable Link-Time Optimization (IPO) in Release builds" ON)
 
 find_package(Vulkan REQUIRED)
 find_package(Threads REQUIRED)
+
+if(VKPOOL_ENABLE_LTO AND CMAKE_BUILD_TYPE STREQUAL "Release")
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT VKPOOL_LTO_SUPPORTED OUTPUT VKPOOL_LTO_ERR)
+else()
+    set(VKPOOL_LTO_SUPPORTED FALSE)
+endif()
 
 # Optional GLSL compiler for test/benchmark SPIR-V shaders
 find_program(GLSLANG_VALIDATOR glslangValidator)
@@ -58,6 +66,7 @@ set_target_properties(vkpool_core PROPERTIES
     VERSION ${PROJECT_VERSION}
     SOVERSION 0
     POSITION_INDEPENDENT_CODE ON
+    INTERPROCEDURAL_OPTIMIZATION_RELEASE ${VKPOOL_LTO_SUPPORTED}
 )
 
 # ---------------------------------------------------------------------------
@@ -93,6 +102,7 @@ if(VKPOOL_BUILD_LAYER)
         POSITION_INDEPENDENT_CODE ON
         BUILD_RPATH "$ORIGIN"
         INSTALL_RPATH "$ORIGIN"
+        INTERPROCEDURAL_OPTIMIZATION_RELEASE ${VKPOOL_LTO_SUPPORTED}
     )
 
     # Generate Khronos Vulkan implicit/explicit layer manifest alongside the .so
@@ -119,10 +129,14 @@ if(VKPOOL_BUILD_CLI)
             Threads::Threads
     )
 
-    target_compile_options(vkpool-cli PRIVATE -Wall -Wextra)
+    target_compile_options(vkpool-cli PRIVATE
+        -Wall -Wextra
+        $<$<CONFIG:Release>:-O3>
+    )
     set_target_properties(vkpool-cli PROPERTIES
         BUILD_RPATH "$ORIGIN"
         INSTALL_RPATH "$ORIGIN"
+        INTERPROCEDURAL_OPTIMIZATION_RELEASE ${VKPOOL_LTO_SUPPORTED}
     )
 endif()
 
@@ -234,4 +248,15 @@ if(VKPOOL_BUILD_TESTS)
             ENVIRONMENT "VK_LAYER_PATH=${CMAKE_CURRENT_BINARY_DIR};VK_INSTANCE_LAYERS=VK_LAYER_VKPOOL_unified_vram;VKPOOL_SIMULATE_MULTI_GPU=2"
         )
     endif()
+
+    add_executable(test_fuzz_vkpool
+        tests/test_fuzz_vkpool.cpp
+    )
+    target_link_libraries(test_fuzz_vkpool PRIVATE vkpool_core Vulkan::Vulkan Threads::Threads)
+    target_compile_definitions(test_fuzz_vkpool PRIVATE VKPOOL_TEST_SPV_PATH="${VKPOOL_TEST_SPV}")
+    target_compile_options(test_fuzz_vkpool PRIVATE -Wall -Wextra)
+    if(TARGET vkpool_shaders)
+        add_dependencies(test_fuzz_vkpool vkpool_shaders)
+    endif()
+    add_test(NAME fuzz_vkpool COMMAND test_fuzz_vkpool)
 endif()

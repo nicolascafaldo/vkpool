@@ -64,6 +64,9 @@ public:
         uint32_t group_z
     );
 
+    vkpool_result_t begin_batch();
+    vkpool_result_t end_batch();
+
     DeviceManager& device_manager() { return devices_; }
     TransferEngine& transfer_engine() { return transfer_; }
     PlacementPlanner* planner() { return planner_.get(); }
@@ -75,6 +78,7 @@ private:
         VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
         VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
         VkPipeline pipeline = VK_NULL_HANDLE;
+        bool uses_push_descriptor = false;
     };
 
     struct ExecSlot {
@@ -82,10 +86,28 @@ private:
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         std::unique_ptr<std::mutex> mutex;
+        // Pre-allocated scratch to avoid per-dispatch heap allocations
+        std::vector<VkDescriptorBufferInfo> scratch_dbi;
+        std::vector<VkWriteDescriptorSet> scratch_writes;
+    };
+
+    struct SlabRange {
+        VkDeviceSize offset = 0;
+        VkDeviceSize size = 0;
+    };
+
+    struct MemorySlab {
+        uint32_t device_idx = 0;
+        uint32_t memory_type_index = 0;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceSize total_size = 0;
+        std::vector<SlabRange> free_ranges;
     };
 
     VkResult init_exec_slots();
     void destroy_exec_slots();
+    void destroy_slabs();
+    VkResult flush_batch_locked();
 
     VkResult get_or_create_pipeline(
         uint32_t device_idx,
@@ -105,10 +127,18 @@ private:
         VkBufferUsageFlags usage,
         VkMemoryPropertyFlags mem_flags,
         VkBuffer* out_buf,
-        VkDeviceMemory* out_mem
+        VkDeviceMemory* out_mem,
+        VkDeviceSize* out_offset = nullptr,
+        bool* out_owns_memory = nullptr
     );
 
-    void destroy_device_buffer(uint32_t device_idx, VkBuffer buf, VkDeviceMemory mem);
+    void destroy_device_buffer(
+        uint32_t device_idx,
+        VkBuffer buf,
+        VkDeviceMemory mem,
+        VkDeviceSize offset = 0,
+        bool owns_memory = true
+    );
 
     vkpool_config_t config_{};
     bool initialized_ = false;
@@ -117,6 +147,15 @@ private:
     std::unique_ptr<PlacementPlanner> planner_;
     TransferEngine transfer_;
     std::vector<ExecSlot> exec_slots_;
+
+    std::mutex slab_mutex_;
+    std::vector<MemorySlab> slabs_;
+
+    std::mutex batch_mutex_;
+    bool batch_active_ = false;
+    int32_t batch_device_ = -1;
+    uint32_t batch_dispatch_count_ = 0;
+    bool batch_cmd_recording_ = false;
 
     mutable std::mutex buffers_mutex_;
     std::unordered_map<vkpool_buffer_id_t, VirtualBuffer> buffers_;

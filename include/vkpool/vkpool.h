@@ -182,6 +182,16 @@ vkpool_result_t vkpool_dispatch_spirv(
     uint32_t group_z
 );
 
+/**
+ * Begin batching consecutive compute dispatches on the same GPU into a single
+ * command buffer separated by pipeline barriers (eliminates per-dispatch fence stalls).
+ * Automatically flushes when switching GPUs, downloading, or calling vkpool_end_batch().
+ */
+vkpool_result_t vkpool_begin_batch(vkpool_context_t ctx);
+
+/** Flush any pending batched compute command buffer and wait for completion. */
+vkpool_result_t vkpool_end_batch(vkpool_context_t ctx);
+
 #ifdef __cplusplus
 }
 #endif

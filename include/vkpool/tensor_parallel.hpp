@@ -4,7 +4,7 @@
 #include "vkpool/transfer_engine.hpp"
 #include "vkpool/vkpool.h"
 
-#include <condition_variable>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -103,12 +103,23 @@ private:
         VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
         VkPipelineLayout pl = VK_NULL_HANDLE;
         VkPipeline pipe = VK_NULL_HANDLE;
+        bool uses_push_descriptor = false;
     };
+
+    static constexpr size_t kFastReduceBytes = 4ULL * 1024ULL * 1024ULL;
 
     struct ExecSlot {
         VkDescriptorPool dpool = VK_NULL_HANDLE;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
+        std::vector<VkDescriptorBufferInfo> scratch_dbi;
+        std::vector<VkWriteDescriptorSet> scratch_writes;
+        // Fast persistently mapped host-cached buffer for zero-copy All-Reduce
+        VkBuffer reduce_buf = VK_NULL_HANDLE;
+        VkDeviceMemory reduce_mem = VK_NULL_HANDLE;
+        void* reduce_mapped = nullptr;
+        VkCommandBuffer reduce_cmd = VK_NULL_HANDLE;
+        VkFence reduce_fence = VK_NULL_HANDLE;
     };
 
     void run_parallel_on_workers(const std::function<void(uint32_t)>& fn);
@@ -133,14 +144,12 @@ private:
     std::vector<std::vector<float>> partials_scratch_;
     std::vector<float> reduced_scratch_;
 
-    // Persistent per-GPU worker pool
-    std::mutex work_mu_;
-    std::condition_variable work_cv_;
-    std::condition_variable done_cv_;
-    std::function<void(uint32_t)> current_task_;
-    uint64_t task_gen_ = 0;
-    uint32_t workers_remaining_ = 0;
-    bool stop_workers_ = false;
+    // Persistent per-GPU worker pool (spin-then-sleep atomic barrier)
+    std::mutex caller_mu_;
+    const std::function<void(uint32_t)>* current_task_ = nullptr;
+    std::atomic<uint64_t> task_gen_{0};
+    std::atomic<uint32_t> workers_remaining_{0};
+    std::atomic<bool> stop_workers_{false};
     std::vector<std::thread> workers_;
 };
 

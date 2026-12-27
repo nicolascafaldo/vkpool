@@ -127,12 +127,30 @@ int main() {
     VKPOOL_CHECK(tel.cross_gpu_transfers == 1);
     VKPOOL_CHECK(tel.cross_gpu_bytes_transferred == ACT_BYTES);
 
+    // Phase 1 Batching proof: batch 8 consecutive GPU 1 dispatches into 1 command buffer submission
+    VKPOOL_CHECK(vkpool_begin_batch(ctx) == VKPOOL_OK);
+    for (int layer = 0; layer < 8; ++layer) {
+        vkpool_buffer_id_t bufs[3] = { w1, cur_in, cur_out };
+        PushParams p{ ACT_N, 1.0f };
+        VKPOOL_CHECK(vkpool_dispatch_spirv(
+            ctx, spirv.data(), spirv.size() * sizeof(uint32_t), "main",
+            bufs, written, 3, &p, sizeof(p), groups, 1, 1) == VKPOOL_OK);
+        std::swap(cur_in, cur_out);
+    }
+    VKPOOL_CHECK(vkpool_end_batch(ctx) == VKPOOL_OK);
+
+    VKPOOL_CHECK(vkpool_buffer_download(ctx, cur_in, host_y.data(), ACT_BYTES, 0) == VKPOOL_OK);
+    for (uint32_t i = 0; i < ACT_N; ++i) {
+        const float expected = host_x[i] + 17.0f; // 1 + 8 + 8 batched layers
+        VKPOOL_CHECK(std::fabs(host_y[i] - expected) < 1e-4f);
+    }
+
     vkpool_buffer_free(ctx, act_b);
     vkpool_buffer_free(ctx, act_a);
     vkpool_buffer_free(ctx, w1);
     vkpool_buffer_free(ctx, w0);
     vkpool_destroy(ctx);
 
-    std::cout << "[PASS] test_perf_residency (1 PCIe crossing across 8 consecutive GPU 1 layers!)\n";
+    std::cout << "[PASS] test_perf_residency (1 PCIe crossing + batched 8-layer GPU 1 chain!)\n";
     return 0;
 }

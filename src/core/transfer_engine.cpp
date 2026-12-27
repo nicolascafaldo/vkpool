@@ -40,19 +40,30 @@ VkResult TransferEngine::initialize(
     }
 
     rings_.resize(n);
+    upload_rings_.resize(n);
     for (uint32_t i = 0; i < devices_->device_count(); ++i) {
-        VkResult res = create_staging_ring(i);
+        auto& dev = devices_->device(i);
+        VkResult res = create_staging_ring(i, rings_[i], dev.host_visible_coherent_mem_type);
         if (res != VK_SUCCESS) {
             shutdown();
             return res;
+        }
+        if (dev.host_visible_wc_mem_type != UINT32_MAX &&
+            dev.host_visible_wc_mem_type != dev.host_visible_coherent_mem_type) {
+            if (create_staging_ring(i, upload_rings_[i], dev.host_visible_wc_mem_type) != VK_SUCCESS) {
+                upload_rings_[i].slots.clear();
+            }
         }
     }
     return VK_SUCCESS;
 }
 
-VkResult TransferEngine::create_staging_ring(uint32_t device_idx) {
+VkResult TransferEngine::create_staging_ring(
+    uint32_t device_idx,
+    DeviceStagingRing& ring,
+    uint32_t preferred_mem_type
+) {
     auto& dev = devices_->device(device_idx);
-    auto& ring = rings_[device_idx];
     ring.device_index = device_idx;
     ring.mutex = std::make_unique<std::mutex>();
     ring.slots.resize(ring_depth_);
@@ -81,12 +92,18 @@ VkResult TransferEngine::create_staging_ring(uint32_t device_idx) {
         VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(dev.device, slot.buffer, &req);
 
-        uint32_t mem_type = DeviceManager::find_memory_type(
-            dev.memory_properties,
-            req.memoryTypeBits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            VK_MEMORY_PROPERTY_HOST_CACHED_BIT
-        );
+        uint32_t mem_type = UINT32_MAX;
+        if (preferred_mem_type != UINT32_MAX && (req.memoryTypeBits & (1u << preferred_mem_type)) != 0) {
+            mem_type = preferred_mem_type;
+        }
+        if (mem_type == UINT32_MAX) {
+            mem_type = DeviceManager::find_memory_type(
+                dev.memory_properties,
+                req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+            );
+        }
         if (mem_type == UINT32_MAX) {
             mem_type = DeviceManager::find_memory_type(
                 dev.memory_properties,
@@ -138,39 +155,129 @@ void TransferEngine::shutdown() {
     if (!devices_) return;
     for (auto& ch : p2p_channels_) {
         if (ch.src_device < devices_->device_count()) {
-            VkDevice sdev = devices_->device(ch.src_device).device;
-            if (sdev != VK_NULL_HANDLE) {
-                if (ch.src_buf != VK_NULL_HANDLE) vkDestroyBuffer(sdev, ch.src_buf, nullptr);
-                if (ch.src_mem != VK_NULL_HANDLE) vkFreeMemory(sdev, ch.src_mem, nullptr);
+            auto& sdev = devices_->device(ch.src_device);
+            if (sdev.device != VK_NULL_HANDLE) {
+                for (auto& sl : ch.slots) {
+                    if (sl.src_fence != VK_NULL_HANDLE) vkDestroyFence(sdev.device, sl.src_fence, nullptr);
+                    if (sl.src_cmd != VK_NULL_HANDLE) vkFreeCommandBuffers(sdev.device, sdev.transfer_cmd_pool, 1, &sl.src_cmd);
+                    if (sl.src_buf != VK_NULL_HANDLE) vkDestroyBuffer(sdev.device, sl.src_buf, nullptr);
+                    if (sl.src_mem != VK_NULL_HANDLE) vkFreeMemory(sdev.device, sl.src_mem, nullptr);
+                }
             }
         }
         if (ch.dst_device < devices_->device_count()) {
-            VkDevice ddev = devices_->device(ch.dst_device).device;
-            if (ddev != VK_NULL_HANDLE) {
-                if (ch.dst_buf != VK_NULL_HANDLE) vkDestroyBuffer(ddev, ch.dst_buf, nullptr);
-                if (ch.dst_mem != VK_NULL_HANDLE) vkFreeMemory(ddev, ch.dst_mem, nullptr);
+            auto& ddev = devices_->device(ch.dst_device);
+            if (ddev.device != VK_NULL_HANDLE) {
+                for (auto& sl : ch.slots) {
+                    if (sl.dst_fence != VK_NULL_HANDLE) vkDestroyFence(ddev.device, sl.dst_fence, nullptr);
+                    if (sl.dst_cmd != VK_NULL_HANDLE) vkFreeCommandBuffers(ddev.device, ddev.transfer_cmd_pool, 1, &sl.dst_cmd);
+                    if (sl.dst_buf != VK_NULL_HANDLE) vkDestroyBuffer(ddev.device, sl.dst_buf, nullptr);
+                    if (sl.dst_mem != VK_NULL_HANDLE) vkFreeMemory(ddev.device, sl.dst_mem, nullptr);
+                }
             }
         }
     }
     p2p_channels_.clear();
 
-    for (auto& ring : rings_) {
-        if (ring.device_index >= devices_->device_count()) continue;
-        auto& dev = devices_->device(ring.device_index);
-        if (dev.device == VK_NULL_HANDLE) continue;
-        vkDeviceWaitIdle(dev.device);
-        for (auto& slot : ring.slots) {
-            if (slot.fence != VK_NULL_HANDLE) vkDestroyFence(dev.device, slot.fence, nullptr);
-            if (slot.cmd != VK_NULL_HANDLE) {
-                vkFreeCommandBuffers(dev.device, dev.transfer_cmd_pool, 1, &slot.cmd);
+    auto destroy_rings = [&](std::vector<DeviceStagingRing>& rvec) {
+        for (auto& ring : rvec) {
+            if (ring.device_index >= devices_->device_count()) continue;
+            auto& dev = devices_->device(ring.device_index);
+            if (dev.device == VK_NULL_HANDLE) continue;
+            vkDeviceWaitIdle(dev.device);
+            for (auto& slot : ring.slots) {
+                if (slot.fence != VK_NULL_HANDLE) vkDestroyFence(dev.device, slot.fence, nullptr);
+                if (slot.cmd != VK_NULL_HANDLE) {
+                    vkFreeCommandBuffers(dev.device, dev.transfer_cmd_pool, 1, &slot.cmd);
+                }
+                if (slot.mapped) vkUnmapMemory(dev.device, slot.memory);
+                if (slot.buffer != VK_NULL_HANDLE) vkDestroyBuffer(dev.device, slot.buffer, nullptr);
+                if (slot.memory != VK_NULL_HANDLE) vkFreeMemory(dev.device, slot.memory, nullptr);
             }
-            if (slot.mapped) vkUnmapMemory(dev.device, slot.memory);
-            if (slot.buffer != VK_NULL_HANDLE) vkDestroyBuffer(dev.device, slot.buffer, nullptr);
-            if (slot.memory != VK_NULL_HANDLE) vkFreeMemory(dev.device, slot.memory, nullptr);
         }
-    }
-    rings_.clear();
+        rvec.clear();
+    };
+    destroy_rings(upload_rings_);
+    destroy_rings(rings_);
     devices_ = nullptr;
+}
+
+bool TransferEngine::try_host_ptr_dma(
+    uint32_t device_idx,
+    VkBuffer gpu_buffer,
+    size_t gpu_offset,
+    void* host_ptr,
+    size_t size_bytes,
+    bool is_upload
+) {
+    if (!devices_ || !host_ptr || size_bytes < 1024ULL * 1024ULL) return false;
+    auto& dev = devices_->device(device_idx);
+    if (!dev.supports_external_memory_host || !dev.pfn_get_memory_host_pointer_props) return false;
+
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(host_ptr);
+    if ((addr & 4095ULL) != 0 || (size_bytes & 4095ULL) != 0) return false;
+
+    constexpr VkExternalMemoryHandleTypeFlagBits kHostType =
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+
+    VkMemoryHostPointerPropertiesEXT hpp{};
+    hpp.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+    if (dev.pfn_get_memory_host_pointer_props(dev.device, kHostType, host_ptr, &hpp) != VK_SUCCESS ||
+        hpp.memoryTypeBits == 0) {
+        return false;
+    }
+
+    VkExternalMemoryBufferCreateInfo ext_bci{};
+    ext_bci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    ext_bci.handleTypes = kHostType;
+
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.pNext = &ext_bci;
+    bci.size = size_bytes;
+    bci.usage = is_upload ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkBuffer host_buf = VK_NULL_HANDLE;
+    if (vkCreateBuffer(dev.device, &bci, nullptr, &host_buf) != VK_SUCCESS) return false;
+
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(dev.device, host_buf, &req);
+    const uint32_t valid_bits = req.memoryTypeBits & hpp.memoryTypeBits;
+    uint32_t mem_type = DeviceManager::find_memory_type(
+        dev.memory_properties, valid_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0
+    );
+    if (mem_type == UINT32_MAX) {
+        vkDestroyBuffer(dev.device, host_buf, nullptr);
+        return false;
+    }
+
+    VkImportMemoryHostPointerInfoEXT imp{};
+    imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+    imp.handleType = kHostType;
+    imp.pHostPointer = host_ptr;
+
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = &imp;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = mem_type;
+
+    VkDeviceMemory host_mem = VK_NULL_HANDLE;
+    if (vkAllocateMemory(dev.device, &mai, nullptr, &host_mem) != VK_SUCCESS ||
+        vkBindBufferMemory(dev.device, host_buf, host_mem, 0) != VK_SUCCESS) {
+        if (host_mem != VK_NULL_HANDLE) vkFreeMemory(dev.device, host_mem, nullptr);
+        vkDestroyBuffer(dev.device, host_buf, nullptr);
+        return false;
+    }
+
+    VkResult copy_res = is_upload
+        ? copy_same_device(device_idx, host_buf, 0, gpu_buffer, gpu_offset, size_bytes)
+        : copy_same_device(device_idx, gpu_buffer, gpu_offset, host_buf, 0, size_bytes);
+
+    vkDestroyBuffer(dev.device, host_buf, nullptr);
+    vkFreeMemory(dev.device, host_mem, nullptr);
+    return copy_res == VK_SUCCESS;
 }
 
 VkResult TransferEngine::upload_to_buffer(
@@ -181,8 +288,14 @@ VkResult TransferEngine::upload_to_buffer(
     size_t size_bytes
 ) {
     if (size_bytes == 0) return VK_SUCCESS;
+    if (try_host_ptr_dma(dst_device, dst_buffer, dst_offset, const_cast<void*>(src_host), size_bytes, true)) {
+        return VK_SUCCESS;
+    }
+
     auto& dev = devices_->device(dst_device);
-    auto& ring = rings_.at(dst_device);
+    auto& ring = (dst_device < upload_rings_.size() && !upload_rings_[dst_device].slots.empty())
+        ? upload_rings_[dst_device]
+        : rings_.at(dst_device);
 
     std::lock_guard<std::mutex> ring_lock(*ring.mutex);
     const auto* src_bytes = static_cast<const uint8_t*>(src_host);
@@ -227,11 +340,11 @@ VkResult TransferEngine::upload_to_buffer(
         remaining -= chunk;
     }
 
-    // Wait for all in-flight ring slots on this device so data is visible to compute
-    std::vector<VkFence> fences;
-    fences.reserve(ring.slots.size());
-    for (const auto& slot : ring.slots) fences.push_back(slot.fence);
-    return vkWaitForFences(dev.device, static_cast<uint32_t>(fences.size()), fences.data(), VK_TRUE, UINT64_MAX);
+    // Wait for all in-flight ring slots on this device without heap allocation
+    VkFence fences[8];
+    const uint32_t fcount = static_cast<uint32_t>(std::min<size_t>(ring.slots.size(), 8));
+    for (uint32_t i = 0; i < fcount; ++i) fences[i] = ring.slots[i].fence;
+    return vkWaitForFences(dev.device, fcount, fences, VK_TRUE, UINT64_MAX);
 }
 
 VkResult TransferEngine::download_from_buffer(
@@ -242,6 +355,9 @@ VkResult TransferEngine::download_from_buffer(
     size_t size_bytes
 ) {
     if (size_bytes == 0) return VK_SUCCESS;
+    if (try_host_ptr_dma(src_device, src_buffer, src_offset, dst_host, size_bytes, false)) {
+        return VK_SUCCESS;
+    }
     auto& dev = devices_->device(src_device);
     auto& ring = rings_.at(src_device);
 
@@ -393,92 +509,115 @@ bool TransferEngine::ensure_dmabuf_channel_locked(DmabufPeerChannel& ch) {
     bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-    int dmabuf_fd = -1;
-    bool fd_transferred = false;
-
     auto abort_init = [&]() {
-        if (ch.dst_buf != VK_NULL_HANDLE) {
-            vkDestroyBuffer(ddev.device, ch.dst_buf, nullptr);
-            ch.dst_buf = VK_NULL_HANDLE;
-        }
-        if (ch.dst_mem != VK_NULL_HANDLE) {
-            vkFreeMemory(ddev.device, ch.dst_mem, nullptr);
-            ch.dst_mem = VK_NULL_HANDLE;
-        }
-        if (dmabuf_fd >= 0 && !fd_transferred) close(dmabuf_fd);
-        if (ch.src_buf != VK_NULL_HANDLE) {
-            vkDestroyBuffer(sdev.device, ch.src_buf, nullptr);
-            ch.src_buf = VK_NULL_HANDLE;
-        }
-        if (ch.src_mem != VK_NULL_HANDLE) {
-            vkFreeMemory(sdev.device, ch.src_mem, nullptr);
-            ch.src_mem = VK_NULL_HANDLE;
+        for (auto& sl : ch.slots) {
+            if (sl.dst_fence != VK_NULL_HANDLE) { vkDestroyFence(ddev.device, sl.dst_fence, nullptr); sl.dst_fence = VK_NULL_HANDLE; }
+            if (sl.dst_cmd != VK_NULL_HANDLE) { vkFreeCommandBuffers(ddev.device, ddev.transfer_cmd_pool, 1, &sl.dst_cmd); sl.dst_cmd = VK_NULL_HANDLE; }
+            if (sl.dst_buf != VK_NULL_HANDLE) { vkDestroyBuffer(ddev.device, sl.dst_buf, nullptr); sl.dst_buf = VK_NULL_HANDLE; }
+            if (sl.dst_mem != VK_NULL_HANDLE) { vkFreeMemory(ddev.device, sl.dst_mem, nullptr); sl.dst_mem = VK_NULL_HANDLE; }
+            if (sl.src_fence != VK_NULL_HANDLE) { vkDestroyFence(sdev.device, sl.src_fence, nullptr); sl.src_fence = VK_NULL_HANDLE; }
+            if (sl.src_cmd != VK_NULL_HANDLE) { vkFreeCommandBuffers(sdev.device, sdev.transfer_cmd_pool, 1, &sl.src_cmd); sl.src_cmd = VK_NULL_HANDLE; }
+            if (sl.src_buf != VK_NULL_HANDLE) { vkDestroyBuffer(sdev.device, sl.src_buf, nullptr); sl.src_buf = VK_NULL_HANDLE; }
+            if (sl.src_mem != VK_NULL_HANDLE) { vkFreeMemory(sdev.device, sl.src_mem, nullptr); sl.src_mem = VK_NULL_HANDLE; }
         }
         return false;
     };
 
-    if (vkCreateBuffer(sdev.device, &bci, nullptr, &ch.src_buf) != VK_SUCCESS) return abort_init();
+    for (uint32_t i = 0; i < kP2pRingDepth; ++i) {
+        auto& sl = ch.slots[i];
+        int dmabuf_fd = -1;
 
-    VkMemoryRequirements src_req{};
-    vkGetBufferMemoryRequirements(sdev.device, ch.src_buf, &src_req);
-    uint32_t src_mem_type = DeviceManager::find_memory_type(
-        sdev.memory_properties, src_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0
-    );
-    if (src_mem_type == UINT32_MAX) return abort_init();
+        if (vkCreateBuffer(sdev.device, &bci, nullptr, &sl.src_buf) != VK_SUCCESS) return abort_init();
 
-    VkExportMemoryAllocateInfo export_ai{};
-    export_ai.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
-    export_ai.handleTypes = kHandleType;
+        VkMemoryRequirements src_req{};
+        vkGetBufferMemoryRequirements(sdev.device, sl.src_buf, &src_req);
+        uint32_t src_mem_type = DeviceManager::find_memory_type(
+            sdev.memory_properties, src_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0
+        );
+        if (src_mem_type == UINT32_MAX) return abort_init();
 
-    VkMemoryAllocateInfo src_mai{};
-    src_mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    src_mai.pNext = &export_ai;
-    src_mai.allocationSize = src_req.size;
-    src_mai.memoryTypeIndex = src_mem_type;
+        VkExportMemoryAllocateInfo export_ai{};
+        export_ai.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+        export_ai.handleTypes = kHandleType;
 
-    if (vkAllocateMemory(sdev.device, &src_mai, nullptr, &ch.src_mem) != VK_SUCCESS ||
-        vkBindBufferMemory(sdev.device, ch.src_buf, ch.src_mem, 0) != VK_SUCCESS) {
-        return abort_init();
-    }
+        VkMemoryAllocateInfo src_mai{};
+        src_mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        src_mai.pNext = &export_ai;
+        src_mai.allocationSize = src_req.size;
+        src_mai.memoryTypeIndex = src_mem_type;
 
-    VkMemoryGetFdInfoKHR get_fd{};
-    get_fd.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
-    get_fd.memory = ch.src_mem;
-    get_fd.handleType = kHandleType;
-    if (sdev.pfn_get_memory_fd(sdev.device, &get_fd, &dmabuf_fd) != VK_SUCCESS || dmabuf_fd < 0) {
-        return abort_init();
-    }
+        if (vkAllocateMemory(sdev.device, &src_mai, nullptr, &sl.src_mem) != VK_SUCCESS ||
+            vkBindBufferMemory(sdev.device, sl.src_buf, sl.src_mem, 0) != VK_SUCCESS) {
+            return abort_init();
+        }
 
-    if (vkCreateBuffer(ddev.device, &bci, nullptr, &ch.dst_buf) != VK_SUCCESS) return abort_init();
+        VkMemoryGetFdInfoKHR get_fd{};
+        get_fd.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+        get_fd.memory = sl.src_mem;
+        get_fd.handleType = kHandleType;
+        if (sdev.pfn_get_memory_fd(sdev.device, &get_fd, &dmabuf_fd) != VK_SUCCESS || dmabuf_fd < 0) {
+            return abort_init();
+        }
 
-    VkMemoryRequirements dst_req{};
-    vkGetBufferMemoryRequirements(ddev.device, ch.dst_buf, &dst_req);
-    uint32_t dst_mem_type = DeviceManager::find_memory_type(
-        ddev.memory_properties, dst_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0
-    );
-    if (dst_mem_type == UINT32_MAX) {
-        dst_mem_type = DeviceManager::find_memory_type(ddev.memory_properties, dst_req.memoryTypeBits, 0, 0);
-    }
-    if (dst_mem_type == UINT32_MAX) return abort_init();
+        if (vkCreateBuffer(ddev.device, &bci, nullptr, &sl.dst_buf) != VK_SUCCESS) {
+            close(dmabuf_fd);
+            return abort_init();
+        }
 
-    VkImportMemoryFdInfoKHR import_fd{};
-    import_fd.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
-    import_fd.handleType = kHandleType;
-    import_fd.fd = dmabuf_fd;
+        VkMemoryRequirements dst_req{};
+        vkGetBufferMemoryRequirements(ddev.device, sl.dst_buf, &dst_req);
+        uint32_t dst_mem_type = DeviceManager::find_memory_type(
+            ddev.memory_properties, dst_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0
+        );
+        if (dst_mem_type == UINT32_MAX) {
+            dst_mem_type = DeviceManager::find_memory_type(ddev.memory_properties, dst_req.memoryTypeBits, 0, 0);
+        }
+        if (dst_mem_type == UINT32_MAX) {
+            close(dmabuf_fd);
+            return abort_init();
+        }
 
-    VkMemoryAllocateInfo dst_mai{};
-    dst_mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    dst_mai.pNext = &import_fd;
-    dst_mai.allocationSize = std::max(src_req.size, dst_req.size);
-    dst_mai.memoryTypeIndex = dst_mem_type;
+        VkImportMemoryFdInfoKHR import_fd{};
+        import_fd.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+        import_fd.handleType = kHandleType;
+        import_fd.fd = dmabuf_fd;
 
-    if (vkAllocateMemory(ddev.device, &dst_mai, nullptr, &ch.dst_mem) != VK_SUCCESS) {
-        return abort_init();
-    }
-    fd_transferred = true;
+        VkMemoryAllocateInfo dst_mai{};
+        dst_mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        dst_mai.pNext = &import_fd;
+        dst_mai.allocationSize = std::max(src_req.size, dst_req.size);
+        dst_mai.memoryTypeIndex = dst_mem_type;
 
-    if (vkBindBufferMemory(ddev.device, ch.dst_buf, ch.dst_mem, 0) != VK_SUCCESS) {
-        return abort_init();
+        if (vkAllocateMemory(ddev.device, &dst_mai, nullptr, &sl.dst_mem) != VK_SUCCESS) {
+            close(dmabuf_fd);
+            return abort_init();
+        }
+        if (vkBindBufferMemory(ddev.device, sl.dst_buf, sl.dst_mem, 0) != VK_SUCCESS) {
+            return abort_init();
+        }
+
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        cbai.commandPool = sdev.transfer_cmd_pool;
+        {
+            std::lock_guard<std::mutex> ql(*sdev.transfer_mutex);
+            if (vkAllocateCommandBuffers(sdev.device, &cbai, &sl.src_cmd) != VK_SUCCESS) return abort_init();
+        }
+        cbai.commandPool = ddev.transfer_cmd_pool;
+        {
+            std::lock_guard<std::mutex> ql(*ddev.transfer_mutex);
+            if (vkAllocateCommandBuffers(ddev.device, &cbai, &sl.dst_cmd) != VK_SUCCESS) return abort_init();
+        }
+
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        if (vkCreateFence(sdev.device, &fci, nullptr, &sl.src_fence) != VK_SUCCESS ||
+            vkCreateFence(ddev.device, &fci, nullptr, &sl.dst_fence) != VK_SUCCESS) {
+            return abort_init();
+        }
     }
 
     ch.capacity_bytes = cap;
@@ -508,16 +647,95 @@ bool TransferEngine::try_copy_dmabuf_p2p(
         return false;
     }
 
+    auto& sdev = devices_->device(src_device);
+    auto& ddev = devices_->device(dst_device);
+
     const auto t0 = std::chrono::steady_clock::now();
-    size_t copied = 0;
-    while (copied < size_bytes) {
-        const size_t chunk = std::min(size_bytes - copied, ch.capacity_bytes);
-        if (copy_same_device(src_device, src_buffer, src_offset + copied, ch.src_buf, 0, chunk) != VK_SUCCESS ||
-            copy_same_device(dst_device, ch.dst_buf, 0, dst_buffer, dst_offset + copied, chunk) != VK_SUCCESS) {
-            ch.supported = false;
-            return false;
+
+    auto launch_src = [&](uint32_t sidx, size_t off, size_t sz) -> bool {
+        auto& sl = ch.slots[sidx];
+        vkWaitForFences(sdev.device, 1, &sl.src_fence, VK_TRUE, UINT64_MAX);
+        vkResetFences(sdev.device, 1, &sl.src_fence);
+
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkResetCommandBuffer(sl.src_cmd, 0);
+        vkBeginCommandBuffer(sl.src_cmd, &bi);
+        VkBufferCopy region{ src_offset + off, 0, sz };
+        vkCmdCopyBuffer(sl.src_cmd, src_buffer, sl.src_buf, 1, &region);
+        vkEndCommandBuffer(sl.src_cmd);
+
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &sl.src_cmd;
+        std::lock_guard<std::mutex> ql(*sdev.transfer_mutex);
+        return vkQueueSubmit(sdev.transfer_queue, 1, &si, sl.src_fence) == VK_SUCCESS;
+    };
+
+    auto launch_dst = [&](uint32_t sidx, size_t off, size_t sz) -> bool {
+        auto& sl = ch.slots[sidx];
+        vkWaitForFences(sdev.device, 1, &sl.src_fence, VK_TRUE, UINT64_MAX);
+        vkWaitForFences(ddev.device, 1, &sl.dst_fence, VK_TRUE, UINT64_MAX);
+        vkResetFences(ddev.device, 1, &sl.dst_fence);
+
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkResetCommandBuffer(sl.dst_cmd, 0);
+        vkBeginCommandBuffer(sl.dst_cmd, &bi);
+        VkBufferCopy region{ 0, dst_offset + off, sz };
+        vkCmdCopyBuffer(sl.dst_cmd, sl.dst_buf, dst_buffer, 1, &region);
+        vkEndCommandBuffer(sl.dst_cmd);
+
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &sl.dst_cmd;
+        std::lock_guard<std::mutex> ql(*ddev.transfer_mutex);
+        return vkQueueSubmit(ddev.transfer_queue, 1, &si, sl.dst_fence) == VK_SUCCESS;
+    };
+
+    // Pipeline src -> p2p and p2p -> dst across kP2pRingDepth slots
+    struct PendingP2p { uint32_t sidx; size_t off; size_t sz; };
+    PendingP2p q[kP2pRingDepth];
+    uint32_t q_head = 0, q_tail = 0, q_count = 0;
+    uint32_t cursor = 0;
+    size_t launched = 0, completed = 0;
+
+    while (launched < size_bytes && q_count < kP2pRingDepth) {
+        const size_t chunk = std::min(size_bytes - launched, ch.capacity_bytes);
+        if (!launch_src(cursor, launched, chunk)) { ch.supported = false; return false; }
+        q[q_tail] = PendingP2p{ cursor, launched, chunk };
+        q_tail = (q_tail + 1) % kP2pRingDepth;
+        ++q_count;
+        cursor = (cursor + 1) % kP2pRingDepth;
+        launched += chunk;
+    }
+
+    while (completed < size_bytes) {
+        const PendingP2p p = q[q_head];
+        q_head = (q_head + 1) % kP2pRingDepth;
+        --q_count;
+        if (!launch_dst(p.sidx, p.off, p.sz)) { ch.supported = false; return false; }
+        completed += p.sz;
+        if (launched < size_bytes) {
+            const size_t chunk = std::min(size_bytes - launched, ch.capacity_bytes);
+            if (!launch_src(cursor, launched, chunk)) { ch.supported = false; return false; }
+            q[q_tail] = PendingP2p{ cursor, launched, chunk };
+            q_tail = (q_tail + 1) % kP2pRingDepth;
+            ++q_count;
+            cursor = (cursor + 1) % kP2pRingDepth;
+            launched += chunk;
         }
-        copied += chunk;
+    }
+
+    VkFence dfences[kP2pRingDepth];
+    for (uint32_t i = 0; i < kP2pRingDepth; ++i) dfences[i] = ch.slots[i].dst_fence;
+    if (vkWaitForFences(ddev.device, kP2pRingDepth, dfences, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        ch.supported = false;
+        return false;
     }
 
     const auto t1 = std::chrono::steady_clock::now();
@@ -561,17 +779,14 @@ VkResult TransferEngine::copy_cross_device(
     std::unique_lock<std::mutex> lock_a(src_device < dst_device ? *sring.mutex : *dring.mutex);
     std::unique_lock<std::mutex> lock_b(src_device < dst_device ? *dring.mutex : *sring.mutex);
 
-    // Pipelined double/multi-buffered transfer:
-    // While chunk k+1 is downloading from src_device -> pinned RAM,
-    // chunk k is copied into dst_device's pinned staging buffer and DMA-uploaded to dst_device.
     struct PendingChunk {
         uint32_t src_slot_idx = 0;
         size_t offset = 0;
         size_t size = 0;
     };
 
-    std::vector<PendingChunk> pipeline;
-    pipeline.reserve(ring_depth_);
+    PendingChunk pipeline[8];
+    uint32_t pipe_head = 0, pipe_tail = 0, pipe_count = 0;
 
     size_t launched = 0;
     size_t completed = 0;
@@ -607,7 +822,9 @@ VkResult TransferEngine::copy_cross_device(
             VkResult res = vkQueueSubmit(sdev.transfer_queue, 1, &si, slot.fence);
             if (res != VK_SUCCESS) return res;
         }
-        pipeline.push_back(PendingChunk{ sidx, off, sz });
+        pipeline[pipe_tail] = PendingChunk{ sidx, off, sz };
+        pipe_tail = (pipe_tail + 1) % 8;
+        ++pipe_count;
         return VK_SUCCESS;
     };
 
@@ -622,7 +839,6 @@ VkResult TransferEngine::copy_cross_device(
         vkWaitForFences(ddev.device, 1, &dslot.fence, VK_TRUE, UINT64_MAX);
         vkResetFences(ddev.device, 1, &dslot.fence);
 
-        // Host RAM copy between pinned staging rings (runs at DDR4/DDR5 bandwidth, ~40-100 GB/s)
         std::memcpy(dslot.mapped, sslot.mapped, pc.size);
 
         VkCommandBufferBeginInfo bi{};
@@ -649,17 +865,18 @@ VkResult TransferEngine::copy_cross_device(
         }
     };
 
-    // Prime pipeline with up to 2 chunks
-    while (launched < size_bytes && pipeline.size() < std::min<uint32_t>(2u, ring_depth_)) {
+    // Prime pipeline up to full ring_depth_
+    while (launched < size_bytes && pipe_count < ring_depth_) {
         const size_t sz = std::min(size_bytes - launched, chunk_bytes_);
         VkResult res = launch_src_download(launched, sz);
         if (res != VK_SUCCESS) return res;
         launched += sz;
     }
 
-    size_t head = 0;
     while (completed < size_bytes) {
-        const PendingChunk pc = pipeline[head++];
+        const PendingChunk pc = pipeline[pipe_head];
+        pipe_head = (pipe_head + 1) % 8;
+        --pipe_count;
         VkResult res = retire_to_dst(pc);
         if (res != VK_SUCCESS) return res;
         completed += pc.size;
@@ -672,13 +889,10 @@ VkResult TransferEngine::copy_cross_device(
         }
     }
 
-    // Ensure all destination uploads have completed before returning
-    std::vector<VkFence> dfences;
-    dfences.reserve(dring.slots.size());
-    for (const auto& slot : dring.slots) dfences.push_back(slot.fence);
-    VkResult wait_res = vkWaitForFences(
-        ddev.device, static_cast<uint32_t>(dfences.size()), dfences.data(), VK_TRUE, UINT64_MAX
-    );
+    VkFence dfences[8];
+    const uint32_t dfcount = static_cast<uint32_t>(std::min<size_t>(dring.slots.size(), 8));
+    for (uint32_t i = 0; i < dfcount; ++i) dfences[i] = dring.slots[i].fence;
+    VkResult wait_res = vkWaitForFences(ddev.device, dfcount, dfences, VK_TRUE, UINT64_MAX);
 
     const auto t1 = std::chrono::steady_clock::now();
     const uint64_t elapsed_ns = static_cast<uint64_t>(

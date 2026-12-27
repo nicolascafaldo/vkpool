@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -120,6 +121,7 @@ struct DeviceDispatch {
     PFN_vkDestroyPipeline DestroyPipeline = nullptr;
     PFN_vkCreateDescriptorPool CreateDescriptorPool = nullptr;
     PFN_vkDestroyDescriptorPool DestroyDescriptorPool = nullptr;
+    PFN_vkResetDescriptorPool ResetDescriptorPool = nullptr;
     PFN_vkAllocateDescriptorSets AllocateDescriptorSets = nullptr;
     PFN_vkUpdateDescriptorSets UpdateDescriptorSets = nullptr;
 
@@ -140,6 +142,7 @@ struct DeviceDispatch {
     PFN_vkCreateFence CreateFence = nullptr;
     PFN_vkDestroyFence DestroyFence = nullptr;
     PFN_vkWaitForFences WaitForFences = nullptr;
+    PFN_vkResetFences ResetFences = nullptr;
 };
 
 struct PooledMemoryRecord {
@@ -196,6 +199,7 @@ struct MirroredPipeline {
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     VkPipelineLayout pl = VK_NULL_HANDLE;
     VkPipeline pipe = VK_NULL_HANDLE;
+    bool uses_push_descriptor = false;
 };
 
 struct DescriptorBindingInfo {
@@ -235,6 +239,15 @@ struct CommandBufferState {
     std::vector<RecordedOp> ops;
 };
 
+struct LayerExecSlot {
+    VkDescriptorPool dpool = VK_NULL_HANDLE;
+    uint32_t dpool_max_sets = 0;
+    uint32_t dpool_max_descs = 0;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    std::mutex mu;
+};
+
 struct DeviceState {
     VkDevice primary_device = VK_NULL_HANDLE;
     InstanceState* instance_state = nullptr;
@@ -242,21 +255,27 @@ struct DeviceState {
     VkPhysicalDeviceMemoryProperties primary_mem_props{};
     uint32_t primary_compute_qf = 0;
     VkCommandPool primary_helper_pool = VK_NULL_HANDLE;
+    LayerExecSlot primary_exec_slot;
 
-    /** Opt 4: Pre-allocated persistently mapped pinned staging buffer on GPU 0. */
-    VkBuffer primary_stage_buf = VK_NULL_HANDLE;
-    VkDeviceMemory primary_stage_mem = VK_NULL_HANDLE;
-    void* primary_stage_mapped = nullptr;
+    /** Opt 4: Double-buffered persistently mapped pinned staging buffers on GPU 0. */
+    static constexpr uint32_t kPrimaryStageSlots = 2;
+    VkBuffer primary_stage_buf[kPrimaryStageSlots]{};
+    VkDeviceMemory primary_stage_mem[kPrimaryStageSlots]{};
+    void* primary_stage_mapped[kPrimaryStageSlots]{};
+    VkCommandBuffer primary_stage_cmd[kPrimaryStageSlots]{};
+    VkFence primary_stage_fence[kPrimaryStageSlots]{};
     size_t primary_stage_size = 0;
 
     uint32_t member_count = 1;
 
     std::unique_ptr<vkpool::DeviceManager> secondary_mgr;
     std::unique_ptr<vkpool::TransferEngine> secondary_transfer;
+    std::vector<std::unique_ptr<LayerExecSlot>> secondary_exec_slots;
     bool secondary_init_attempted = false;
     std::unique_ptr<vkpool::PlacementPlanner> planner;
 
-    std::mutex mu;
+    std::shared_mutex mu;
+    std::mutex cmd_mu; // Dedicated mutex for command-buffer recording state
     std::unordered_map<uint64_t, std::unique_ptr<PooledMemoryRecord>> memories;
     std::unordered_map<uint64_t, PooledBufferRecord> buffers;
     std::unordered_map<uint64_t, ShaderModuleRecord> shaders;
@@ -419,7 +438,7 @@ void patch_memory_properties(const InstanceState* inst, VkPhysicalDeviceMemoryPr
 
 bool ensure_secondary_mgr(DeviceState* dstate) {
     if (!dstate || dstate->member_count <= 1) return false;
-    std::lock_guard<std::mutex> lock(dstate->mu);
+    std::unique_lock<std::shared_mutex> lock(dstate->mu);
     if (dstate->secondary_mgr) return true;
     if (dstate->secondary_init_attempted) return false;
     dstate->secondary_init_attempted = true;
@@ -441,6 +460,10 @@ bool ensure_secondary_mgr(DeviceState* dstate) {
         const size_t chunk = static_cast<size_t>(read_env_u32("VKPOOL_STAGING_MB", 32)) * 1024ULL * 1024ULL;
         const uint32_t depth = read_env_u32("VKPOOL_RING_DEPTH", 4);
         if (xfer->initialize(mgr.get(), chunk, depth, enable_p2p) == VK_SUCCESS) {
+            dstate->secondary_exec_slots.resize(mgr->device_count());
+            for (uint32_t i = 0; i < mgr->device_count(); ++i) {
+                dstate->secondary_exec_slots[i] = std::make_unique<LayerExecSlot>();
+            }
             dstate->secondary_mgr = std::move(mgr);
             dstate->secondary_transfer = std::move(xfer);
         } else {
@@ -471,7 +494,10 @@ VkResult ensure_primary_helper_pool(DeviceState* dstate) {
 }
 
 VkResult ensure_primary_staging(DeviceState* dstate) {
-    if (dstate->primary_stage_buf != VK_NULL_HANDLE) return VK_SUCCESS;
+    if (dstate->primary_stage_buf[0] != VK_NULL_HANDLE) return VK_SUCCESS;
+
+    VkResult pool_res = ensure_primary_helper_pool(dstate);
+    if (pool_res != VK_SUCCESS) return pool_res;
 
     const size_t stage_bytes = std::clamp<size_t>(
         static_cast<size_t>(read_env_u32("VKPOOL_STAGING_MB", 16)) * 1024ULL * 1024ULL,
@@ -479,56 +505,86 @@ VkResult ensure_primary_staging(DeviceState* dstate) {
         32ULL * 1024ULL * 1024ULL
     );
 
-    VkBufferCreateInfo bci{};
-    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size = stage_bytes;
-    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    auto cleanup_all = [&]() {
+        for (uint32_t s = 0; s < DeviceState::kPrimaryStageSlots; ++s) {
+            if (dstate->primary_stage_fence[s] != VK_NULL_HANDLE && dstate->next.DestroyFence) {
+                dstate->next.DestroyFence(dstate->primary_device, dstate->primary_stage_fence[s], nullptr);
+                dstate->primary_stage_fence[s] = VK_NULL_HANDLE;
+            }
+            if (dstate->primary_stage_cmd[s] != VK_NULL_HANDLE && dstate->next.FreeCommandBuffers) {
+                dstate->next.FreeCommandBuffers(dstate->primary_device, dstate->primary_helper_pool, 1, &dstate->primary_stage_cmd[s]);
+                dstate->primary_stage_cmd[s] = VK_NULL_HANDLE;
+            }
+            if (dstate->primary_stage_mapped[s] && dstate->primary_stage_mem[s] != VK_NULL_HANDLE) {
+                dstate->next.UnmapMemory(dstate->primary_device, dstate->primary_stage_mem[s]);
+                dstate->primary_stage_mapped[s] = nullptr;
+            }
+            if (dstate->primary_stage_buf[s] != VK_NULL_HANDLE) {
+                dstate->next.DestroyBuffer(dstate->primary_device, dstate->primary_stage_buf[s], nullptr);
+                dstate->primary_stage_buf[s] = VK_NULL_HANDLE;
+            }
+            if (dstate->primary_stage_mem[s] != VK_NULL_HANDLE) {
+                dstate->next.FreeMemory(dstate->primary_device, dstate->primary_stage_mem[s], nullptr);
+                dstate->primary_stage_mem[s] = VK_NULL_HANDLE;
+            }
+        }
+    };
 
-    VkResult res = dstate->next.CreateBuffer(dstate->primary_device, &bci, nullptr, &dstate->primary_stage_buf);
-    if (res != VK_SUCCESS) return res;
+    for (uint32_t s = 0; s < DeviceState::kPrimaryStageSlots; ++s) {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = stage_bytes;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-    VkMemoryRequirements req{};
-    dstate->next.GetBufferMemoryRequirements(dstate->primary_device, dstate->primary_stage_buf, &req);
-    uint32_t mtype = vkpool::DeviceManager::find_memory_type(
-        dstate->primary_mem_props,
-        req.memoryTypeBits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        VK_MEMORY_PROPERTY_HOST_CACHED_BIT
-    );
-    if (mtype == UINT32_MAX) {
-        mtype = vkpool::DeviceManager::find_memory_type(
+        VkResult res = dstate->next.CreateBuffer(dstate->primary_device, &bci, nullptr, &dstate->primary_stage_buf[s]);
+        if (res != VK_SUCCESS) { cleanup_all(); return res; }
+
+        VkMemoryRequirements req{};
+        dstate->next.GetBufferMemoryRequirements(dstate->primary_device, dstate->primary_stage_buf[s], &req);
+        uint32_t mtype = vkpool::DeviceManager::find_memory_type(
             dstate->primary_mem_props,
             req.memoryTypeBits,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            0
+            VK_MEMORY_PROPERTY_HOST_CACHED_BIT
         );
-    }
+        if (mtype == UINT32_MAX) {
+            mtype = vkpool::DeviceManager::find_memory_type(
+                dstate->primary_mem_props,
+                req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                0
+            );
+        }
 
-    VkMemoryAllocateInfo mai{};
-    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = mtype;
-    res = dstate->next.AllocateMemory(dstate->primary_device, &mai, nullptr, &dstate->primary_stage_mem);
-    if (res == VK_SUCCESS) {
-        res = dstate->next.BindBufferMemory(dstate->primary_device, dstate->primary_stage_buf, dstate->primary_stage_mem, 0);
-    }
-    if (res == VK_SUCCESS) {
-        res = dstate->next.MapMemory(
-            dstate->primary_device, dstate->primary_stage_mem, 0, stage_bytes, 0, &dstate->primary_stage_mapped
-        );
-    }
-    if (res != VK_SUCCESS) {
-        if (dstate->primary_stage_buf != VK_NULL_HANDLE) {
-            dstate->next.DestroyBuffer(dstate->primary_device, dstate->primary_stage_buf, nullptr);
-            dstate->primary_stage_buf = VK_NULL_HANDLE;
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = mtype;
+        res = dstate->next.AllocateMemory(dstate->primary_device, &mai, nullptr, &dstate->primary_stage_mem[s]);
+        if (res == VK_SUCCESS) {
+            res = dstate->next.BindBufferMemory(dstate->primary_device, dstate->primary_stage_buf[s], dstate->primary_stage_mem[s], 0);
         }
-        if (dstate->primary_stage_mem != VK_NULL_HANDLE) {
-            dstate->next.FreeMemory(dstate->primary_device, dstate->primary_stage_mem, nullptr);
-            dstate->primary_stage_mem = VK_NULL_HANDLE;
+        if (res == VK_SUCCESS) {
+            res = dstate->next.MapMemory(
+                dstate->primary_device, dstate->primary_stage_mem[s], 0, stage_bytes, 0, &dstate->primary_stage_mapped[s]
+            );
         }
-        dstate->primary_stage_mapped = nullptr;
-        return res;
+        if (res == VK_SUCCESS) {
+            VkCommandBufferAllocateInfo cbai{};
+            cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            cbai.commandPool = dstate->primary_helper_pool;
+            cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cbai.commandBufferCount = 1;
+            res = dstate->next.AllocateCommandBuffers(dstate->primary_device, &cbai, &dstate->primary_stage_cmd[s]);
+        }
+        if (res == VK_SUCCESS) {
+            VkFenceCreateInfo fci{};
+            fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+            res = dstate->next.CreateFence(dstate->primary_device, &fci, nullptr, &dstate->primary_stage_fence[s]);
+        }
+        if (res != VK_SUCCESS) { cleanup_all(); return res; }
     }
     dstate->primary_stage_size = stage_bytes;
     return VK_SUCCESS;
@@ -542,42 +598,49 @@ VkResult primary_submit_one_shot(
     VkResult res = ensure_primary_helper_pool(dstate);
     if (res != VK_SUCCESS) return res;
 
-    VkCommandBufferAllocateInfo cbai{};
-    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbai.commandPool = dstate->primary_helper_pool;
-    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 1;
+    auto& slot = dstate->primary_exec_slot;
+    std::lock_guard<std::mutex> slock(slot.mu);
 
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    res = dstate->next.AllocateCommandBuffers(dstate->primary_device, &cbai, &cmd);
-    if (res != VK_SUCCESS) return res;
+    if (slot.cmd == VK_NULL_HANDLE) {
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = dstate->primary_helper_pool;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        res = dstate->next.AllocateCommandBuffers(dstate->primary_device, &cbai, &slot.cmd);
+        if (res != VK_SUCCESS) return res;
+    }
+    if (slot.fence == VK_NULL_HANDLE) {
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        res = dstate->next.CreateFence(dstate->primary_device, &fci, nullptr, &slot.fence);
+        if (res != VK_SUCCESS) return res;
+    } else if (dstate->next.ResetFences) {
+        dstate->next.ResetFences(dstate->primary_device, 1, &slot.fence);
+    }
 
+    if (dstate->next.ResetCommandBuffer) {
+        dstate->next.ResetCommandBuffer(slot.cmd, 0);
+    }
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    dstate->next.BeginCommandBuffer(cmd, &bi);
-    record_fn(cmd);
-    dstate->next.EndCommandBuffer(cmd);
-
-    VkFence fence = VK_NULL_HANDLE;
-    VkFenceCreateInfo fci{};
-    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    dstate->next.CreateFence(dstate->primary_device, &fci, nullptr, &fence);
+    dstate->next.BeginCommandBuffer(slot.cmd, &bi);
+    record_fn(slot.cmd);
+    dstate->next.EndCommandBuffer(slot.cmd);
 
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd;
-    res = dstate->next.QueueSubmit(queue, 1, &si, fence);
+    si.pCommandBuffers = &slot.cmd;
+    res = dstate->next.QueueSubmit(queue, 1, &si, slot.fence);
     if (res == VK_SUCCESS) {
-        res = dstate->next.WaitForFences(dstate->primary_device, 1, &fence, VK_TRUE, UINT64_MAX);
+        res = dstate->next.WaitForFences(dstate->primary_device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
     }
-    if (fence != VK_NULL_HANDLE) dstate->next.DestroyFence(dstate->primary_device, fence, nullptr);
-    dstate->next.FreeCommandBuffers(dstate->primary_device, dstate->primary_helper_pool, 1, &cmd);
     return res;
 }
 
-/** Zero-malloc cross-boundary transfer: GPU 0 buffer <-> GPU k buffer via GPU 0's persistent pinned staging buffer. */
+/** Zero-malloc double-buffered cross-boundary transfer: GPU 0 buffer <-> GPU k buffer. */
 VkResult copy_primary_to_secondary(
     DeviceState* dstate,
     VkQueue primary_queue,
@@ -606,21 +669,68 @@ VkResult copy_primary_to_secondary(
     VkResult res = ensure_primary_staging(dstate);
     if (res != VK_SUCCESS) return res;
 
-    VkDeviceSize copied = 0;
-    while (copied < size) {
-        const VkDeviceSize chunk = std::min<VkDeviceSize>(size - copied, dstate->primary_stage_size);
-        res = primary_submit_one_shot(dstate, primary_queue, [&](VkCommandBuffer cmd) {
-            VkBufferCopy reg{ src_offset + copied, 0, chunk };
-            dstate->next.CmdCopyBuffer(cmd, src_rec.real_buffer, dstate->primary_stage_buf, 1, &reg);
-        });
+    auto launch_primary_read = [&](uint32_t sidx, VkDeviceSize off, VkDeviceSize chunk) -> VkResult {
+        VkFence f = dstate->primary_stage_fence[sidx];
+        VkCommandBuffer cmd = dstate->primary_stage_cmd[sidx];
+        VkResult r = dstate->next.WaitForFences(dstate->primary_device, 1, &f, VK_TRUE, UINT64_MAX);
+        if (r != VK_SUCCESS) return r;
+        if (dstate->next.ResetFences) dstate->next.ResetFences(dstate->primary_device, 1, &f);
+        if (dstate->next.ResetCommandBuffer) dstate->next.ResetCommandBuffer(cmd, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        dstate->next.BeginCommandBuffer(cmd, &bi);
+        VkBufferCopy reg{ src_offset + off, 0, chunk };
+        dstate->next.CmdCopyBuffer(cmd, src_rec.real_buffer, dstate->primary_stage_buf[sidx], 1, &reg);
+        dstate->next.EndCommandBuffer(cmd);
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        return dstate->next.QueueSubmit(primary_queue, 1, &si, f);
+    };
+
+    struct Pending { uint32_t sidx; VkDeviceSize off; VkDeviceSize chunk; };
+    Pending q[DeviceState::kPrimaryStageSlots]{};
+    uint32_t q_head = 0, q_tail = 0, q_count = 0, cursor = 0;
+    VkDeviceSize launched = 0, completed = 0;
+
+    while (launched < size && q_count < DeviceState::kPrimaryStageSlots) {
+        const VkDeviceSize chunk = std::min<VkDeviceSize>(size - launched, dstate->primary_stage_size);
+        res = launch_primary_read(cursor, launched, chunk);
+        if (res != VK_SUCCESS) return res;
+        q[q_tail] = Pending{ cursor, launched, chunk };
+        q_tail = (q_tail + 1) % DeviceState::kPrimaryStageSlots;
+        ++q_count;
+        cursor = (cursor + 1) % DeviceState::kPrimaryStageSlots;
+        launched += chunk;
+    }
+
+    while (completed < size) {
+        const Pending p = q[q_head];
+        q_head = (q_head + 1) % DeviceState::kPrimaryStageSlots;
+        --q_count;
+        res = dstate->next.WaitForFences(dstate->primary_device, 1, &dstate->primary_stage_fence[p.sidx], VK_TRUE, UINT64_MAX);
         if (res != VK_SUCCESS) return res;
 
+        // Overlap next GPU 0 DMA read while secondary_transfer uploads current chunk
+        if (launched < size) {
+            const VkDeviceSize chunk = std::min<VkDeviceSize>(size - launched, dstate->primary_stage_size);
+            res = launch_primary_read(cursor, launched, chunk);
+            if (res != VK_SUCCESS) return res;
+            q[q_tail] = Pending{ cursor, launched, chunk };
+            q_tail = (q_tail + 1) % DeviceState::kPrimaryStageSlots;
+            ++q_count;
+            cursor = (cursor + 1) % DeviceState::kPrimaryStageSlots;
+            launched += chunk;
+        }
+
         res = dstate->secondary_transfer->upload_to_buffer(
-            dst_dev, dst_buf, static_cast<size_t>(dst_offset + copied),
-            dstate->primary_stage_mapped, static_cast<size_t>(chunk)
+            dst_dev, dst_buf, static_cast<size_t>(dst_offset + p.off),
+            dstate->primary_stage_mapped[p.sidx], static_cast<size_t>(p.chunk)
         );
         if (res != VK_SUCCESS) return res;
-        copied += chunk;
+        completed += p.chunk;
     }
     return VK_SUCCESS;
 }
@@ -654,22 +764,42 @@ VkResult copy_secondary_to_primary(
     if (res != VK_SUCCESS) return res;
 
     VkDeviceSize copied = 0;
+    uint32_t cursor = 0;
     while (copied < size) {
         const VkDeviceSize chunk = std::min<VkDeviceSize>(size - copied, dstate->primary_stage_size);
+        const uint32_t sidx = cursor;
+        cursor = (cursor + 1) % DeviceState::kPrimaryStageSlots;
+
+        res = dstate->next.WaitForFences(dstate->primary_device, 1, &dstate->primary_stage_fence[sidx], VK_TRUE, UINT64_MAX);
+        if (res != VK_SUCCESS) return res;
+
         res = dstate->secondary_transfer->download_from_buffer(
             src_dev, src_buf, static_cast<size_t>(src_offset + copied),
-            dstate->primary_stage_mapped, static_cast<size_t>(chunk)
+            dstate->primary_stage_mapped[sidx], static_cast<size_t>(chunk)
         );
         if (res != VK_SUCCESS) return res;
 
-        res = primary_submit_one_shot(dstate, primary_queue, [&](VkCommandBuffer cmd) {
-            VkBufferCopy reg{ 0, dst_offset + copied, chunk };
-            dstate->next.CmdCopyBuffer(cmd, dstate->primary_stage_buf, dst_rec.real_buffer, 1, &reg);
-        });
+        if (dstate->next.ResetFences) dstate->next.ResetFences(dstate->primary_device, 1, &dstate->primary_stage_fence[sidx]);
+        if (dstate->next.ResetCommandBuffer) dstate->next.ResetCommandBuffer(dstate->primary_stage_cmd[sidx], 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        dstate->next.BeginCommandBuffer(dstate->primary_stage_cmd[sidx], &bi);
+        VkBufferCopy reg{ 0, dst_offset + copied, chunk };
+        dstate->next.CmdCopyBuffer(dstate->primary_stage_cmd[sidx], dstate->primary_stage_buf[sidx], dst_rec.real_buffer, 1, &reg);
+        dstate->next.EndCommandBuffer(dstate->primary_stage_cmd[sidx]);
+
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &dstate->primary_stage_cmd[sidx];
+        res = dstate->next.QueueSubmit(primary_queue, 1, &si, dstate->primary_stage_fence[sidx]);
         if (res != VK_SUCCESS) return res;
         copied += chunk;
     }
-    return VK_SUCCESS;
+    return dstate->next.WaitForFences(
+        dstate->primary_device, DeviceState::kPrimaryStageSlots, dstate->primary_stage_fence, VK_TRUE, UINT64_MAX
+    );
 }
 
 /** Opt 1: Ensure a persistent shadow buffer exists on `target_dev` (1..N-1) for `rec`. */
@@ -725,7 +855,7 @@ VkResult materialize_buffer_on_device(
     VkBuffer src_buf = VK_NULL_HANDLE;
     VkBuffer dst_buf = VK_NULL_HANDLE;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         auto it = dstate->buffers.find(reinterpret_cast<uint64_t>(buf_handle));
         if (it == dstate->buffers.end()) return VK_ERROR_UNKNOWN;
         auto& rec = it->second;
@@ -759,7 +889,7 @@ VkResult materialize_buffer_on_device(
     }
 
     if (res == VK_SUCCESS) {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         auto it = dstate->buffers.find(reinterpret_cast<uint64_t>(buf_handle));
         if (it != dstate->buffers.end()) {
             it->second.latest_valid_device = target_dev;
@@ -779,7 +909,7 @@ VkResult get_or_create_mirrored_pipeline(
     const uint64_t cache_key =
         reinterpret_cast<uint64_t>(orig_pipe) ^ (static_cast<uint64_t>(exec_dev) << 56);
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::shared_lock<std::shared_mutex> lock(dstate->mu);
         auto it = dstate->mirrored_pipelines.find(cache_key);
         if (it != dstate->mirrored_pipelines.end()) {
             *out_mp = it->second;
@@ -791,7 +921,7 @@ VkResult get_or_create_mirrored_pipeline(
     ShaderModuleRecord shader_rec{};
     PipelineLayoutRecord pl_rec{};
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::shared_lock<std::shared_mutex> lock(dstate->mu);
         auto pit = dstate->pipelines.find(reinterpret_cast<uint64_t>(orig_pipe));
         if (pit == dstate->pipelines.end()) return VK_ERROR_UNKNOWN;
         pipe_rec = pit->second;
@@ -815,6 +945,10 @@ VkResult get_or_create_mirrored_pipeline(
 
     VkDescriptorSetLayoutCreateInfo dslci{};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    if (dev.supports_push_descriptor && dev.pfn_cmd_push_descriptor_set) {
+        dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+        mp.uses_push_descriptor = true;
+    }
     dslci.bindingCount = static_cast<uint32_t>(bindings.size());
     dslci.pBindings = bindings.data();
     if (res == VK_SUCCESS) res = vkCreateDescriptorSetLayout(dev.device, &dslci, nullptr, &mp.dsl);
@@ -834,7 +968,7 @@ VkResult get_or_create_mirrored_pipeline(
     cpci.stage.module = mp.sm;
     cpci.stage.pName = pipe_rec.entry_point.c_str();
     cpci.layout = mp.pl;
-    if (res == VK_SUCCESS) res = vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &cpci, nullptr, &mp.pipe);
+    if (res == VK_SUCCESS) res = vkCreateComputePipelines(dev.device, dev.pipeline_cache, 1, &cpci, nullptr, &mp.pipe);
 
     if (res != VK_SUCCESS) {
         if (mp.pipe != VK_NULL_HANDLE) vkDestroyPipeline(dev.device, mp.pipe, nullptr);
@@ -845,8 +979,16 @@ VkResult get_or_create_mirrored_pipeline(
     }
 
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
-        dstate->mirrored_pipelines[cache_key] = mp;
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
+        auto [it, inserted] = dstate->mirrored_pipelines.emplace(cache_key, mp);
+        if (!inserted) {
+            if (mp.pipe != VK_NULL_HANDLE) vkDestroyPipeline(dev.device, mp.pipe, nullptr);
+            if (mp.pl != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev.device, mp.pl, nullptr);
+            if (mp.dsl != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(dev.device, mp.dsl, nullptr);
+            if (mp.sm != VK_NULL_HANDLE) vkDestroyShaderModule(dev.device, mp.sm, nullptr);
+            *out_mp = it->second;
+            return VK_SUCCESS;
+        }
     }
     *out_mp = mp;
     return VK_SUCCESS;
@@ -857,7 +999,7 @@ VkResult replay_copy_op(DeviceState* dstate, VkQueue primary_queue, const Record
     uint32_t src_dev = 0;
     VkBuffer src_buf = VK_NULL_HANDLE;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         auto sit = dstate->buffers.find(reinterpret_cast<uint64_t>(op.src_buffer));
         auto dit = dstate->buffers.find(reinterpret_cast<uint64_t>(op.dst_buffer));
         if (sit == dstate->buffers.end() || dit == dstate->buffers.end()) return VK_ERROR_UNKNOWN;
@@ -929,7 +1071,7 @@ PreparedDispatch plan_recorded_dispatch(DeviceState* dstate, const RecordedOp& o
     std::vector<vkpool::DispatchOperand> router_ops;
 
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::shared_lock<std::shared_mutex> lock(dstate->mu);
         for (uint32_t s = 0; s < op.bound_sets.size(); ++s) {
             auto dsit = dstate->desc_sets.find(reinterpret_cast<uint64_t>(op.bound_sets[s]));
             if (dsit == dstate->desc_sets.end()) continue;
@@ -1015,35 +1157,79 @@ VkResult execute_secondary_dispatch_batch(
         if (r != VK_SUCCESS) return r;
     }
 
-    // 2. Allocate descriptor sets for the entire batch in ONE descriptor pool
-    VkDescriptorPoolSize dps{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, std::max<uint32_t>(1u, total_descriptors) };
-    VkDescriptorPoolCreateInfo dpci{};
-    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = static_cast<uint32_t>(batch.size());
-    dpci.poolSizeCount = 1;
-    dpci.pPoolSizes = &dps;
+    // 2. Reuse per-device LayerExecSlot
+    auto& slot = *dstate->secondary_exec_slots.at(exec_dev);
+    std::lock_guard<std::mutex> slock(slot.mu);
 
-    VkDescriptorPool dpool = VK_NULL_HANDLE;
-    VkResult res = vkCreateDescriptorPool(dev.device, &dpci, nullptr, &dpool);
-    if (res != VK_SUCCESS) return res;
+    bool all_push_desc = true;
+    for (const auto& mp : pipes) {
+        if (!mp.uses_push_descriptor) { all_push_desc = false; break; }
+    }
 
-    std::vector<VkDescriptorSetLayout> set_layouts(batch.size());
-    for (size_t d = 0; d < batch.size(); ++d) set_layouts[d] = pipes[d].dsl;
+    if (slot.cmd == VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> qlock(*dev.compute_mutex);
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = dev.compute_cmd_pool;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        VkResult r = vkAllocateCommandBuffers(dev.device, &cbai, &slot.cmd);
+        if (r != VK_SUCCESS) return r;
+    }
+    if (slot.fence == VK_NULL_HANDLE) {
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        VkResult r = vkCreateFence(dev.device, &fci, nullptr, &slot.fence);
+        if (r != VK_SUCCESS) return r;
+    } else {
+        vkResetFences(dev.device, 1, &slot.fence);
+    }
 
     std::vector<VkDescriptorSet> dsets(batch.size(), VK_NULL_HANDLE);
-    VkDescriptorSetAllocateInfo dsai{};
-    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    dsai.descriptorPool = dpool;
-    dsai.descriptorSetCount = static_cast<uint32_t>(batch.size());
-    dsai.pSetLayouts = set_layouts.data();
-    res = vkAllocateDescriptorSets(dev.device, &dsai, dsets.data());
+    VkResult res = VK_SUCCESS;
+    if (!all_push_desc) {
+        const uint32_t needed_sets = static_cast<uint32_t>(batch.size());
+        const uint32_t needed_descs = std::max<uint32_t>(1u, total_descriptors);
+        if (slot.dpool == VK_NULL_HANDLE || slot.dpool_max_sets < needed_sets || slot.dpool_max_descs < needed_descs) {
+            if (slot.dpool != VK_NULL_HANDLE) {
+                vkDestroyDescriptorPool(dev.device, slot.dpool, nullptr);
+                slot.dpool = VK_NULL_HANDLE;
+            }
+            const uint32_t alloc_sets = std::max<uint32_t>(needed_sets, 64u);
+            const uint32_t alloc_descs = std::max<uint32_t>(needed_descs, 256u);
+            VkDescriptorPoolSize dps{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, alloc_descs };
+            VkDescriptorPoolCreateInfo dpci{};
+            dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            dpci.maxSets = alloc_sets;
+            dpci.poolSizeCount = 1;
+            dpci.pPoolSizes = &dps;
+            res = vkCreateDescriptorPool(dev.device, &dpci, nullptr, &slot.dpool);
+            if (res != VK_SUCCESS) return res;
+            slot.dpool_max_sets = alloc_sets;
+            slot.dpool_max_descs = alloc_descs;
+        } else {
+            res = vkResetDescriptorPool(dev.device, slot.dpool, 0);
+            if (res != VK_SUCCESS) return res;
+        }
+
+        std::vector<VkDescriptorSetLayout> set_layouts(batch.size());
+        for (size_t d = 0; d < batch.size(); ++d) set_layouts[d] = pipes[d].dsl;
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = slot.dpool;
+        dsai.descriptorSetCount = static_cast<uint32_t>(batch.size());
+        dsai.pSetLayouts = set_layouts.data();
+        res = vkAllocateDescriptorSets(dev.device, &dsai, dsets.data());
+    }
 
     if (res == VK_SUCCESS) {
         std::vector<VkDescriptorBufferInfo> dbis;
         std::vector<VkWriteDescriptorSet> writes;
         dbis.reserve(total_descriptors);
         writes.reserve(total_descriptors);
+        std::vector<uint32_t> per_dispatch_write_off(batch.size(), 0);
         for (size_t d = 0; d < batch.size(); ++d) {
+            per_dispatch_write_off[d] = static_cast<uint32_t>(writes.size());
             for (size_t i = 0; i < batch[d].bound_ops.size(); ++i) {
                 const auto& bo = batch[d].bound_ops[i];
                 dbis.push_back(VkDescriptorBufferInfo{ batch_bufs[d][i], bo.offset, bo.effective_size });
@@ -1057,72 +1243,67 @@ VkResult execute_secondary_dispatch_batch(
                 writes.push_back(w);
             }
         }
-        vkUpdateDescriptorSets(dev.device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+        if (!all_push_desc && !writes.empty()) {
+            vkUpdateDescriptorSets(dev.device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+        }
 
-        // 3. Record ALL dispatches in the batch into ONE VkCommandBuffer with compute barriers
+        // 3. Record ALL dispatches in the batch into ONE reusable VkCommandBuffer with compute barriers
         std::lock_guard<std::mutex> qlock(*dev.compute_mutex);
-        VkCommandBuffer cmd = VK_NULL_HANDLE;
-        VkCommandBufferAllocateInfo cbai{};
-        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        cbai.commandPool = dev.compute_cmd_pool;
-        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cbai.commandBufferCount = 1;
-        res = vkAllocateCommandBuffers(dev.device, &cbai, &cmd);
+        vkResetCommandBuffer(slot.cmd, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(slot.cmd, &bi);
+
+        for (size_t d = 0; d < batch.size(); ++d) {
+            if (d > 0) {
+                VkMemoryBarrier mb{};
+                mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                vkCmdPipelineBarrier(
+                    slot.cmd,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0, 1, &mb, 0, nullptr, 0, nullptr
+                );
+            }
+            vkCmdBindPipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[d].pipe);
+            if (all_push_desc) {
+                const uint32_t wcount = static_cast<uint32_t>(batch[d].bound_ops.size());
+                if (wcount > 0) {
+                    dev.pfn_cmd_push_descriptor_set(
+                        slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[d].pl,
+                        0, wcount, writes.data() + per_dispatch_write_off[d]
+                    );
+                }
+            } else {
+                vkCmdBindDescriptorSets(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[d].pl, 0, 1, &dsets[d], 0, nullptr);
+            }
+            if (!batch[d].op->push_constants.empty()) {
+                vkCmdPushConstants(
+                    slot.cmd, pipes[d].pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                    0, static_cast<uint32_t>(batch[d].op->push_constants.size()),
+                    batch[d].op->push_constants.data()
+                );
+            }
+            vkCmdDispatch(slot.cmd, batch[d].op->group_x, batch[d].op->group_y, batch[d].op->group_z);
+        }
+        vkEndCommandBuffer(slot.cmd);
+
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &slot.cmd;
+        res = vkQueueSubmit(dev.compute_queue, 1, &si, slot.fence);
         if (res == VK_SUCCESS) {
-            VkCommandBufferBeginInfo bi{};
-            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            vkBeginCommandBuffer(cmd, &bi);
-
-            for (size_t d = 0; d < batch.size(); ++d) {
-                if (d > 0) {
-                    VkMemoryBarrier mb{};
-                    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-                    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-                    vkCmdPipelineBarrier(
-                        cmd,
-                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        0, 1, &mb, 0, nullptr, 0, nullptr
-                    );
-                }
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[d].pipe);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[d].pl, 0, 1, &dsets[d], 0, nullptr);
-                if (!batch[d].op->push_constants.empty()) {
-                    vkCmdPushConstants(
-                        cmd, pipes[d].pl, VK_SHADER_STAGE_COMPUTE_BIT,
-                        0, static_cast<uint32_t>(batch[d].op->push_constants.size()),
-                        batch[d].op->push_constants.data()
-                    );
-                }
-                vkCmdDispatch(cmd, batch[d].op->group_x, batch[d].op->group_y, batch[d].op->group_z);
-            }
-            vkEndCommandBuffer(cmd);
-
-            VkFence fence = VK_NULL_HANDLE;
-            VkFenceCreateInfo fci{};
-            fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-            vkCreateFence(dev.device, &fci, nullptr, &fence);
-
-            VkSubmitInfo si{};
-            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-            si.commandBufferCount = 1;
-            si.pCommandBuffers = &cmd;
-            res = vkQueueSubmit(dev.compute_queue, 1, &si, fence);
-            if (res == VK_SUCCESS) {
-                res = vkWaitForFences(dev.device, 1, &fence, VK_TRUE, UINT64_MAX);
-            }
-            if (fence != VK_NULL_HANDLE) vkDestroyFence(dev.device, fence, nullptr);
-            vkFreeCommandBuffers(dev.device, dev.compute_cmd_pool, 1, &cmd);
+            res = vkWaitForFences(dev.device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
         }
     }
 
-    vkDestroyDescriptorPool(dev.device, dpool, nullptr);
-
     // 4. Opt 1 (Lazy Write-Back): mark non-weight operands latest_valid on `exec_dev` (NO copy back to GPU 0!)
     if (res == VK_SUCCESS) {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         for (const auto& pd : batch) {
             for (const auto& bo : pd.bound_ops) {
                 if (!bo.is_pinned_weight) {
@@ -1385,6 +1566,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateDevice(
     LOAD_DEV_FN(DestroyPipeline, DestroyPipeline);
     LOAD_DEV_FN(CreateDescriptorPool, CreateDescriptorPool);
     LOAD_DEV_FN(DestroyDescriptorPool, DestroyDescriptorPool);
+    LOAD_DEV_FN(ResetDescriptorPool, ResetDescriptorPool);
     LOAD_DEV_FN(AllocateDescriptorSets, AllocateDescriptorSets);
     LOAD_DEV_FN(UpdateDescriptorSets, UpdateDescriptorSets);
 
@@ -1405,6 +1587,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateDevice(
     LOAD_DEV_FN(CreateFence, CreateFence);
     LOAD_DEV_FN(DestroyFence, DestroyFence);
     LOAD_DEV_FN(WaitForFences, WaitForFences);
+    LOAD_DEV_FN(ResetFences, ResetFences);
 #undef LOAD_DEV_FN
 
     dstate->member_count = static_cast<uint32_t>(std::max<size_t>(1, inst->members.size()));
@@ -1473,16 +1656,44 @@ VKAPI_ATTR void VKAPI_CALL vkpool_DestroyDevice(
             }
             brec.shadows.clear();
         }
+        for (size_t i = 0; i < dstate->secondary_exec_slots.size(); ++i) {
+            if (i < dstate->secondary_mgr->device_count() && dstate->secondary_exec_slots[i]) {
+                auto& sdev = dstate->secondary_mgr->device(static_cast<uint32_t>(i));
+                auto& sl = *dstate->secondary_exec_slots[i];
+                if (sdev.device != VK_NULL_HANDLE) {
+                    if (sl.fence != VK_NULL_HANDLE) vkDestroyFence(sdev.device, sl.fence, nullptr);
+                    if (sl.cmd != VK_NULL_HANDLE) vkFreeCommandBuffers(sdev.device, sdev.compute_cmd_pool, 1, &sl.cmd);
+                    if (sl.dpool != VK_NULL_HANDLE) vkDestroyDescriptorPool(sdev.device, sl.dpool, nullptr);
+                }
+            }
+        }
+        dstate->secondary_exec_slots.clear();
     }
 
-    if (dstate->primary_stage_mapped && dstate->primary_stage_mem != VK_NULL_HANDLE) {
-        dstate->next.UnmapMemory(device, dstate->primary_stage_mem);
+    if (dstate->primary_exec_slot.fence != VK_NULL_HANDLE && dstate->next.DestroyFence) {
+        dstate->next.DestroyFence(device, dstate->primary_exec_slot.fence, nullptr);
     }
-    if (dstate->primary_stage_buf != VK_NULL_HANDLE) {
-        dstate->next.DestroyBuffer(device, dstate->primary_stage_buf, nullptr);
+    if (dstate->primary_exec_slot.cmd != VK_NULL_HANDLE && dstate->primary_helper_pool != VK_NULL_HANDLE &&
+        dstate->next.FreeCommandBuffers) {
+        dstate->next.FreeCommandBuffers(device, dstate->primary_helper_pool, 1, &dstate->primary_exec_slot.cmd);
     }
-    if (dstate->primary_stage_mem != VK_NULL_HANDLE) {
-        dstate->next.FreeMemory(device, dstate->primary_stage_mem, nullptr);
+    for (uint32_t s = 0; s < DeviceState::kPrimaryStageSlots; ++s) {
+        if (dstate->primary_stage_fence[s] != VK_NULL_HANDLE && dstate->next.DestroyFence) {
+            dstate->next.DestroyFence(device, dstate->primary_stage_fence[s], nullptr);
+        }
+        if (dstate->primary_stage_cmd[s] != VK_NULL_HANDLE && dstate->primary_helper_pool != VK_NULL_HANDLE &&
+            dstate->next.FreeCommandBuffers) {
+            dstate->next.FreeCommandBuffers(device, dstate->primary_helper_pool, 1, &dstate->primary_stage_cmd[s]);
+        }
+        if (dstate->primary_stage_mapped[s] && dstate->primary_stage_mem[s] != VK_NULL_HANDLE) {
+            dstate->next.UnmapMemory(device, dstate->primary_stage_mem[s]);
+        }
+        if (dstate->primary_stage_buf[s] != VK_NULL_HANDLE) {
+            dstate->next.DestroyBuffer(device, dstate->primary_stage_buf[s], nullptr);
+        }
+        if (dstate->primary_stage_mem[s] != VK_NULL_HANDLE) {
+            dstate->next.FreeMemory(device, dstate->primary_stage_mem[s], nullptr);
+        }
     }
     if (dstate->primary_helper_pool != VK_NULL_HANDLE && dstate->next.DestroyCommandPool) {
         dstate->next.DestroyCommandPool(device, dstate->primary_helper_pool, nullptr);
@@ -1543,7 +1754,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
                 rec->memory_type_index = mem_idx;
                 rec->is_device_local = is_device_local;
                 rec->is_host_visible = is_host_visible;
-                std::lock_guard<std::mutex> lock(dstate->mu);
+                std::unique_lock<std::shared_mutex> lock(dstate->mu);
                 dstate->memories[reinterpret_cast<uint64_t>(*pMemory)] = std::move(rec);
             } else if (is_device_local && dstate->planner && has_secondaries) {
                 dstate->planner->release(0, static_cast<size_t>(pAllocateInfo->allocationSize));
@@ -1576,7 +1787,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
     auto* raw_ptr = rec.get();
     VkDeviceMemory synth_handle = reinterpret_cast<VkDeviceMemory>(raw_ptr);
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         dstate->memories[reinterpret_cast<uint64_t>(synth_handle)] = std::move(rec);
     }
     *pMemory = synth_handle;
@@ -1594,7 +1805,7 @@ VKAPI_ATTR void VKAPI_CALL vkpool_FreeMemory(
 
     std::unique_ptr<PooledMemoryRecord> rec;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         auto it = dstate->memories.find(reinterpret_cast<uint64_t>(memory));
         if (it != dstate->memories.end()) {
             rec = std::move(it->second);
@@ -1632,7 +1843,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_MapMemory(
     uint32_t owner = 0;
     VkDeviceMemory real_mem = memory;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         auto it = dstate->memories.find(reinterpret_cast<uint64_t>(memory));
         if (it != dstate->memories.end()) {
             owner = it->second->owner_device;
@@ -1654,7 +1865,7 @@ VKAPI_ATTR void VKAPI_CALL vkpool_UnmapMemory(VkDevice device, VkDeviceMemory me
     uint32_t owner = 0;
     VkDeviceMemory real_mem = memory;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         auto it = dstate->memories.find(reinterpret_cast<uint64_t>(memory));
         if (it != dstate->memories.end()) {
             owner = it->second->owner_device;
@@ -1691,7 +1902,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateBuffer(
         brec.owner_device = 0;
         brec.latest_valid_device = 0;
         brec.real_buffer = *pBuffer;
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         dstate->buffers[reinterpret_cast<uint64_t>(*pBuffer)] = std::move(brec);
     }
     return res;
@@ -1713,7 +1924,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_BindBufferMemory(
     bool found_buf = false;
 
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         auto mit = dstate->memories.find(reinterpret_cast<uint64_t>(memory));
         if (mit != dstate->memories.end()) {
             mem_owner = mit->second->owner_device;
@@ -1730,7 +1941,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_BindBufferMemory(
     if (mem_owner == 0) {
         VkResult res = dstate->next.BindBufferMemory(device, buffer, real_mem, memoryOffset);
         if (res == VK_SUCCESS) {
-            std::lock_guard<std::mutex> lock(dstate->mu);
+            std::unique_lock<std::shared_mutex> lock(dstate->mu);
             auto bit = dstate->buffers.find(reinterpret_cast<uint64_t>(buffer));
             if (bit != dstate->buffers.end()) {
                 bit->second.bound_memory = real_mem;
@@ -1756,7 +1967,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_BindBufferMemory(
     }
 
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         auto bit = dstate->buffers.find(reinterpret_cast<uint64_t>(buffer));
         if (bit != dstate->buffers.end()) {
             bit->second.owner_device = mem_owner;
@@ -1782,7 +1993,7 @@ VKAPI_ATTR void VKAPI_CALL vkpool_DestroyBuffer(
     PooledBufferRecord brec{};
     bool found = false;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         auto it = dstate->buffers.find(reinterpret_cast<uint64_t>(buffer));
         if (it != dstate->buffers.end()) {
             brec = std::move(it->second);
@@ -1823,7 +2034,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateShaderModule(
     if (res == VK_SUCCESS && pCreateInfo && pCreateInfo->pCode && pCreateInfo->codeSize > 0) {
         ShaderModuleRecord rec{};
         rec.spirv.assign(pCreateInfo->pCode, pCreateInfo->pCode + (pCreateInfo->codeSize / sizeof(uint32_t)));
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         dstate->shaders[reinterpret_cast<uint64_t>(*pShaderModule)] = std::move(rec);
     }
     return res;
@@ -1837,7 +2048,7 @@ VKAPI_ATTR void VKAPI_CALL vkpool_DestroyShaderModule(
     DeviceState* dstate = get_device_state(device);
     if (!dstate) return;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         dstate->shaders.erase(reinterpret_cast<uint64_t>(shaderModule));
     }
     dstate->next.DestroyShaderModule(device, shaderModule, pAllocator);
@@ -1857,7 +2068,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateDescriptorSetLayout(
         if (pCreateInfo->pBindings && pCreateInfo->bindingCount > 0) {
             rec.bindings.assign(pCreateInfo->pBindings, pCreateInfo->pBindings + pCreateInfo->bindingCount);
         }
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         dstate->ds_layouts[reinterpret_cast<uint64_t>(*pSetLayout)] = std::move(rec);
     }
     return res;
@@ -1871,7 +2082,7 @@ VKAPI_ATTR void VKAPI_CALL vkpool_DestroyDescriptorSetLayout(
     DeviceState* dstate = get_device_state(device);
     if (!dstate) return;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         dstate->ds_layouts.erase(reinterpret_cast<uint64_t>(descriptorSetLayout));
     }
     dstate->next.DestroyDescriptorSetLayout(device, descriptorSetLayout, pAllocator);
@@ -1897,7 +2108,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreatePipelineLayout(
                 pCreateInfo->pPushConstantRanges + pCreateInfo->pushConstantRangeCount
             );
         }
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         dstate->pipe_layouts[reinterpret_cast<uint64_t>(*pPipelineLayout)] = std::move(rec);
     }
     return res;
@@ -1911,7 +2122,7 @@ VKAPI_ATTR void VKAPI_CALL vkpool_DestroyPipelineLayout(
     DeviceState* dstate = get_device_state(device);
     if (!dstate) return;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         dstate->pipe_layouts.erase(reinterpret_cast<uint64_t>(pipelineLayout));
     }
     dstate->next.DestroyPipelineLayout(device, pipelineLayout, pAllocator);
@@ -1931,7 +2142,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateComputePipelines(
         device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines
     );
     if (res == VK_SUCCESS && pCreateInfos && pPipelines) {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         for (uint32_t i = 0; i < createInfoCount; ++i) {
             ComputePipelineRecord rec{};
             rec.shader_module = pCreateInfos[i].stage.module;
@@ -1953,7 +2164,7 @@ VKAPI_ATTR void VKAPI_CALL vkpool_DestroyPipeline(
 
     std::vector<MirroredPipeline> to_destroy;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         dstate->pipelines.erase(reinterpret_cast<uint64_t>(pipeline));
         for (uint32_t d = 1; d < dstate->member_count; ++d) {
             const uint64_t k = reinterpret_cast<uint64_t>(pipeline) ^ (static_cast<uint64_t>(d) << 56);
@@ -1987,7 +2198,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateDescriptorSets(
     if (!dstate) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult res = dstate->next.AllocateDescriptorSets(device, pAllocateInfo, pDescriptorSets);
     if (res == VK_SUCCESS && pAllocateInfo && pDescriptorSets) {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; ++i) {
             DescriptorSetRecord rec{};
             rec.layout = pAllocateInfo->pSetLayouts ? pAllocateInfo->pSetLayouts[i] : VK_NULL_HANDLE;
@@ -2011,7 +2222,7 @@ VKAPI_ATTR void VKAPI_CALL vkpool_UpdateDescriptorSets(
     primary_writes.reserve(descriptorWriteCount);
 
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
         for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
             const auto& w = pDescriptorWrites[i];
             bool touches_secondary = false;
@@ -2055,7 +2266,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_BeginCommandBuffer(
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return VK_ERROR_INITIALIZATION_FAILED;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::lock_guard<std::mutex> lock(dstate->cmd_mu);
         dstate->cmd_buffers[commandBuffer] = CommandBufferState{};
     }
     return dstate->next.BeginCommandBuffer(commandBuffer, pBeginInfo);
@@ -2068,7 +2279,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_ResetCommandBuffer(
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return VK_ERROR_INITIALIZATION_FAILED;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::lock_guard<std::mutex> lock(dstate->cmd_mu);
         dstate->cmd_buffers.erase(commandBuffer);
     }
     return dstate->next.ResetCommandBuffer(commandBuffer, flags);
@@ -2083,7 +2294,7 @@ VKAPI_ATTR void VKAPI_CALL vkpool_FreeCommandBuffers(
     DeviceState* dstate = get_device_state(device);
     if (!dstate) return;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::lock_guard<std::mutex> lock(dstate->cmd_mu);
         for (uint32_t i = 0; i < commandBufferCount; ++i) {
             dstate->cmd_buffers.erase(pCommandBuffers[i]);
         }
@@ -2100,7 +2311,7 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdBindPipeline(
     if (!dstate) return;
     bool forward = true;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::lock_guard<std::mutex> lock(dstate->cmd_mu);
         auto& cb = dstate->cmd_buffers[commandBuffer];
         if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
             cb.bound_pipeline = pipeline;
@@ -2122,9 +2333,29 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdBindDescriptorSets(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return;
+
+    bool touches_secondary = false;
+    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
+        std::shared_lock<std::shared_mutex> dlock(dstate->mu);
+        for (uint32_t i = 0; i < descriptorSetCount; ++i) {
+            auto dsit = dstate->desc_sets.find(reinterpret_cast<uint64_t>(pDescriptorSets[i]));
+            if (dsit != dstate->desc_sets.end()) {
+                for (const auto& [bidx, binfo] : dsit->second.bindings) {
+                    auto bit = dstate->buffers.find(reinterpret_cast<uint64_t>(binfo.buffer));
+                    if (bit != dstate->buffers.end() &&
+                        (bit->second.owner_device > 0 || bit->second.latest_valid_device > 0)) {
+                        touches_secondary = true;
+                        break;
+                    }
+                }
+            }
+            if (touches_secondary) break;
+        }
+    }
+
     bool forward = true;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::lock_guard<std::mutex> clock(dstate->cmd_mu);
         auto& cb = dstate->cmd_buffers[commandBuffer];
         if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
             cb.bound_layout = layout;
@@ -2133,17 +2364,8 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdBindDescriptorSets(
             }
             for (uint32_t i = 0; i < descriptorSetCount; ++i) {
                 cb.bound_sets[firstSet + i] = pDescriptorSets[i];
-                auto dsit = dstate->desc_sets.find(reinterpret_cast<uint64_t>(pDescriptorSets[i]));
-                if (dsit != dstate->desc_sets.end()) {
-                    for (const auto& [bidx, binfo] : dsit->second.bindings) {
-                        auto bit = dstate->buffers.find(reinterpret_cast<uint64_t>(binfo.buffer));
-                        if (bit != dstate->buffers.end() &&
-                            (bit->second.owner_device > 0 || bit->second.latest_valid_device > 0)) {
-                            cb.has_cross_gpu_ops = true;
-                        }
-                    }
-                }
             }
+            if (touches_secondary) cb.has_cross_gpu_ops = true;
         }
         forward = !cb.has_cross_gpu_ops;
     }
@@ -2167,7 +2389,7 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdPushConstants(
     if (!dstate) return;
     bool forward = true;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::lock_guard<std::mutex> lock(dstate->cmd_mu);
         auto& cb = dstate->cmd_buffers[commandBuffer];
         if (cb.push_constants.size() < offset + size) {
             cb.push_constants.resize(offset + size, 0);
@@ -2191,10 +2413,9 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdCopyBuffer(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return;
-    bool forward = true;
+    bool touches_secondary = false;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
-        auto& cb = dstate->cmd_buffers[commandBuffer];
+        std::shared_lock<std::shared_mutex> dlock(dstate->mu);
         auto sit = dstate->buffers.find(reinterpret_cast<uint64_t>(srcBuffer));
         auto dit = dstate->buffers.find(reinterpret_cast<uint64_t>(dstBuffer));
         const uint32_t sdev = (sit != dstate->buffers.end())
@@ -2203,9 +2424,13 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdCopyBuffer(
         const uint32_t ddev = (dit != dstate->buffers.end())
             ? std::max(dit->second.owner_device, dit->second.latest_valid_device)
             : 0u;
-        if (sdev > 0 || ddev > 0) {
-            cb.has_cross_gpu_ops = true;
-        }
+        touches_secondary = (sdev > 0 || ddev > 0);
+    }
+    bool forward = true;
+    {
+        std::lock_guard<std::mutex> clock(dstate->cmd_mu);
+        auto& cb = dstate->cmd_buffers[commandBuffer];
+        if (touches_secondary) cb.has_cross_gpu_ops = true;
         RecordedOp op{};
         op.kind = RecordedOp::Kind::CopyBuffer;
         op.src_buffer = srcBuffer;
@@ -2231,7 +2456,7 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdDispatch(
     if (!dstate) return;
     bool forward = true;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::lock_guard<std::mutex> lock(dstate->cmd_mu);
         auto& cb = dstate->cmd_buffers[commandBuffer];
         RecordedOp op{};
         op.kind = RecordedOp::Kind::Dispatch;
@@ -2261,7 +2486,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_QueueSubmit(
 
     bool any_cross_gpu = false;
     {
-        std::lock_guard<std::mutex> lock(dstate->mu);
+        std::lock_guard<std::mutex> lock(dstate->cmd_mu);
         for (uint32_t s = 0; s < submitCount; ++s) {
             for (uint32_t c = 0; c < pSubmits[s].commandBufferCount; ++c) {
                 auto it = dstate->cmd_buffers.find(pSubmits[s].pCommandBuffers[c]);
@@ -2283,7 +2508,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_QueueSubmit(
         for (uint32_t c = 0; c < pSubmits[s].commandBufferCount; ++c) {
             std::vector<RecordedOp> ops;
             {
-                std::lock_guard<std::mutex> lock(dstate->mu);
+                std::lock_guard<std::mutex> lock(dstate->cmd_mu);
                 auto it = dstate->cmd_buffers.find(pSubmits[s].pCommandBuffers[c]);
                 if (it != dstate->cmd_buffers.end()) {
                     ops = it->second.ops;

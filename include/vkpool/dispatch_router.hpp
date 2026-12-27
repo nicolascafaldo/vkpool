@@ -46,6 +46,12 @@ public:
         uint32_t device_count,
         const std::vector<DispatchOperand>& operands
     );
+
+    static DispatchPlan plan_dispatch(
+        uint32_t device_count,
+        const DispatchOperand* operands,
+        size_t operand_count
+    );
 };
 
 } // namespace vkpool

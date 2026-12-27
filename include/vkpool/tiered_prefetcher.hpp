@@ -5,8 +5,10 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -58,9 +60,14 @@ public:
     PrefetcherStats stats() const;
 
 private:
+    struct AlignedFree {
+        void operator()(uint8_t* p) const { std::free(p); }
+    };
+
     struct ExpertEntry {
         uint64_t id = 0;
-        std::vector<uint8_t> ram_backing;
+        std::unique_ptr<uint8_t[], AlignedFree> ram_backing;
+        size_t size_bytes = 0;
         bool pinned = false;
         vkpool_buffer_id_t vram_buf = 0;
         bool loading = false;

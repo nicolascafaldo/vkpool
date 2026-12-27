@@ -25,19 +25,25 @@ struct PooledDevice {
     uint32_t compute_queue_family = UINT32_MAX;
     uint32_t transfer_queue_family = UINT32_MAX;
     VkQueue compute_queue = VK_NULL_HANDLE;
+    VkQueue compute_queue_async = VK_NULL_HANDLE; // Optional 2nd ACE compute queue for overlapped work
     VkQueue transfer_queue = VK_NULL_HANDLE;
     bool has_dedicated_transfer_queue = false;
+    bool has_async_compute_queue = false;
 
     VkCommandPool compute_cmd_pool = VK_NULL_HANDLE;
     VkCommandPool transfer_cmd_pool = VK_NULL_HANDLE;
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
 
     // Mutexes protecting queue submission & command pool allocation per device
     std::unique_ptr<std::mutex> compute_mutex;
+    std::unique_ptr<std::mutex> compute_async_mutex;
     std::unique_ptr<std::mutex> transfer_mutex;
 
     // Memory type indices
     uint32_t device_local_mem_type = UINT32_MAX;
+    uint32_t rebar_mem_type = UINT32_MAX; // DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT
     uint32_t host_visible_coherent_mem_type = UINT32_MAX;
+    uint32_t host_visible_wc_mem_type = UINT32_MAX; // HOST_VISIBLE | HOST_COHERENT without HOST_CACHED (write-combined)
     uint32_t host_cached_mem_type = UINT32_MAX;
 
     // VRAM & capability metadata
@@ -45,11 +51,18 @@ struct PooledDevice {
     uint64_t max_allocation_bytes = 0;
     bool supports_dmabuf_p2p = false;
     bool supports_external_memory_fd = false;
+    bool supports_external_memory_host = false;
+    bool supports_push_descriptor = false;
     bool supports_timeline_semaphore = false;
     bool supports_sparse_binding = false;
+    bool supports_subgroup_size_control = false;
+    bool supports_memory_priority = false;
+    bool supports_overallocation_amd = false;
     bool is_amd_gfx803 = false;
     bool is_simulated_slice = false;
     PFN_vkGetMemoryFdKHR pfn_get_memory_fd = nullptr;
+    PFN_vkCmdPushDescriptorSetKHR pfn_cmd_push_descriptor_set = nullptr;
+    PFN_vkGetMemoryHostPointerPropertiesEXT pfn_get_memory_host_pointer_props = nullptr;
 
     std::string display_name() const { return std::string(properties.deviceName); }
     const char* vendor_name() const {

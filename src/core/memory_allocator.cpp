@@ -32,7 +32,7 @@ bool PlacementPlanner::can_fit_on_device(uint32_t idx, size_t size_bytes, bool r
 
 int32_t PlacementPlanner::plan_and_reserve(size_t size_bytes, vkpool_buffer_hint_t hint) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (budgets_.empty()) {
+    if (budgets_.empty() || size_bytes == 0) {
         return -2;
     }
 
@@ -94,7 +94,9 @@ int32_t PlacementPlanner::plan_and_reserve(size_t size_bytes, vkpool_buffer_hint
 
     // Pass 3: host-RAM overflow tier (256 GiB system RAM safety net)
     if (enable_host_overflow_) {
-        if (host_overflow_limit_ == 0 || host_overflow_used_ + size_bytes <= host_overflow_limit_) {
+        if ((host_overflow_limit_ == 0 && size_bytes <= std::numeric_limits<uint64_t>::max() - host_overflow_used_) ||
+            (host_overflow_limit_ > 0 && host_overflow_used_ <= host_overflow_limit_ &&
+             size_bytes <= host_overflow_limit_ - host_overflow_used_)) {
             host_overflow_used_ += size_bytes;
             return -1;
         }

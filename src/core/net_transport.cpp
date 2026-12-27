@@ -207,7 +207,7 @@ void NetPoolServer::handle_client(int client_fd) {
             uint64_t dst_off = 0, sz = 0;
             int32_t rc = VKPOOL_ERR_INVALID_ARG;
             if (read_pod(req, off, &id) && read_pod(req, off, &dst_off) && read_pod(req, off, &sz) &&
-                off + sz <= req.size()) {
+                sz <= req.size() - off) {
                 rc = vkpool_buffer_upload(ctx_, id, req.data() + off, static_cast<size_t>(sz), static_cast<size_t>(dst_off));
             }
             append_pod(resp, rc);
@@ -216,7 +216,9 @@ void NetPoolServer::handle_client(int client_fd) {
             vkpool_buffer_id_t id = 0;
             uint64_t src_off = 0, sz = 0;
             int32_t rc = VKPOOL_ERR_INVALID_ARG;
-            if (read_pod(req, off, &id) && read_pod(req, off, &src_off) && read_pod(req, off, &sz)) {
+            constexpr uint64_t kMaxDownloadBytes = 512ULL * 1024ULL * 1024ULL;
+            if (read_pod(req, off, &id) && read_pod(req, off, &src_off) && read_pod(req, off, &sz) &&
+                sz <= kMaxDownloadBytes) {
                 std::vector<uint8_t> tmp(static_cast<size_t>(sz));
                 rc = vkpool_buffer_download(ctx_, id, tmp.data(), static_cast<size_t>(sz), static_cast<size_t>(src_off));
                 append_pod(resp, rc);
@@ -233,9 +235,12 @@ void NetPoolServer::handle_client(int client_fd) {
             if (read_pod(req, off, &gx) && read_pod(req, off, &gy) && read_pod(req, off, &gz) &&
                 read_pod(req, off, &buf_count) && read_pod(req, off, &ep_len) &&
                 read_pod(req, off, &spirv_bytes) && read_pod(req, off, &push_bytes)) {
-                const size_t needed =
-                    buf_count * (sizeof(vkpool_buffer_id_t) + sizeof(int32_t)) + ep_len + spirv_bytes + push_bytes;
-                if (off + needed <= req.size() && buf_count > 0 && ep_len > 0 && spirv_bytes > 0) {
+                const uint64_t needed =
+                    static_cast<uint64_t>(buf_count) * (sizeof(vkpool_buffer_id_t) + sizeof(int32_t)) +
+                    static_cast<uint64_t>(ep_len) + static_cast<uint64_t>(spirv_bytes) +
+                    static_cast<uint64_t>(push_bytes);
+                if (needed <= req.size() - off && buf_count > 0 && ep_len > 0 &&
+                    spirv_bytes > 0 && (spirv_bytes % sizeof(uint32_t)) == 0) {
                     std::vector<vkpool_buffer_id_t> ids(buf_count);
                     std::vector<int> written(buf_count);
                     for (uint32_t i = 0; i < buf_count; ++i) read_pod(req, off, &ids[i]);

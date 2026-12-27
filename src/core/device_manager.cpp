@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <set>
@@ -92,13 +93,24 @@ VkResult DeviceManager::initialize(
         instance_ = external_instance;
         owns_instance_ = false;
     } else {
+        uint32_t loader_api = VK_API_VERSION_1_2;
+        auto pfn_enum_ver = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+            vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion")
+        );
+        if (pfn_enum_ver) {
+            uint32_t ver = 0;
+            if (pfn_enum_ver(&ver) == VK_SUCCESS && ver >= VK_API_VERSION_1_3) {
+                loader_api = VK_API_VERSION_1_3;
+            }
+        }
+
         VkApplicationInfo app_info{};
         app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app_info.pApplicationName = "vkpool";
         app_info.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
         app_info.pEngineName = "vkpool_core";
         app_info.engineVersion = VK_MAKE_VERSION(0, 1, 0);
-        app_info.apiVersion = VK_API_VERSION_1_2;
+        app_info.apiVersion = loader_api;
 
         VkInstanceCreateInfo create_info{};
         create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -252,26 +264,63 @@ VkResult DeviceManager::initialize(
                 dev.supports_dmabuf_p2p = true;
             }
         }
+        if (has_ext(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
+            enabled_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+            dev.supports_push_descriptor = true;
+        }
+        if (has_ext(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) &&
+            has_ext(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
+            if (!dev.supports_external_memory_fd) {
+                enabled_exts.push_back(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+            }
+            enabled_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+            dev.supports_external_memory_host = true;
+        }
+        if (has_ext(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)) {
+            enabled_exts.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+            dev.supports_subgroup_size_control = true;
+        }
+        if (has_ext(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME)) {
+            enabled_exts.push_back(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
+            dev.supports_memory_priority = true;
+        }
+        if (has_ext(VK_AMD_MEMORY_OVERALLOCATION_BEHAVIOR_EXTENSION_NAME)) {
+            enabled_exts.push_back(VK_AMD_MEMORY_OVERALLOCATION_BEHAVIOR_EXTENSION_NAME);
+            dev.supports_overallocation_amd = true;
+        }
         if (dev.properties.apiVersion >= VK_API_VERSION_1_2 ||
             has_ext(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) {
             dev.supports_timeline_semaphore = true;
         }
 
-        // Build queue create infos
+        // Build queue create infos (request up to 2 compute queues for AMD ACE overlap)
         std::set<uint32_t> unique_qfs = { dev.compute_queue_family, dev.transfer_queue_family };
         std::vector<VkDeviceQueueCreateInfo> queue_infos;
-        float queue_priority = 1.0f;
+        const float queue_priorities[2] = { 1.0f, 0.8f };
+        uint32_t compute_q_count = 1;
         for (uint32_t qf : unique_qfs) {
             VkDeviceQueueCreateInfo qci{};
             qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
             qci.queueFamilyIndex = qf;
-            qci.queueCount = 1;
-            qci.pQueuePriorities = &queue_priority;
+            if (qf == dev.compute_queue_family && qfs[qf].queueCount >= 2) {
+                qci.queueCount = 2;
+                compute_q_count = 2;
+            } else {
+                qci.queueCount = 1;
+            }
+            qci.pQueuePriorities = queue_priorities;
             queue_infos.push_back(qci);
         }
 
+        VkDeviceMemoryOverallocationCreateInfoAMD over_amd{};
+        over_amd.sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_OVERALLOCATION_CREATE_INFO_AMD;
+        over_amd.overallocationBehavior = VK_MEMORY_OVERALLOCATION_BEHAVIOR_ALLOWED_AMD;
+
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        if (dev.supports_overallocation_amd) {
+            dci.pNext = &over_amd;
+        }
         dci.queueCreateInfoCount = static_cast<uint32_t>(queue_infos.size());
         dci.pQueueCreateInfos = queue_infos.data();
         dci.enabledExtensionCount = static_cast<uint32_t>(enabled_exts.size());
@@ -285,15 +334,37 @@ VkResult DeviceManager::initialize(
         }
 
         vkGetDeviceQueue(dev.device, dev.compute_queue_family, 0, &dev.compute_queue);
-        vkGetDeviceQueue(dev.device, dev.transfer_queue_family, 0, &dev.transfer_queue);
+        if (compute_q_count >= 2) {
+            vkGetDeviceQueue(dev.device, dev.compute_queue_family, 1, &dev.compute_queue_async);
+            dev.has_async_compute_queue = true;
+        } else {
+            dev.compute_queue_async = dev.compute_queue;
+        }
+        if (!dev.has_dedicated_transfer_queue && compute_q_count >= 2) {
+            // Use 2nd ACE queue for transfers when no dedicated SDMA queue exists
+            dev.transfer_queue = dev.compute_queue_async;
+        } else {
+            vkGetDeviceQueue(dev.device, dev.transfer_queue_family, 0, &dev.transfer_queue);
+        }
 
         if (dev.supports_external_memory_fd) {
             dev.pfn_get_memory_fd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
                 vkGetDeviceProcAddr(dev.device, "vkGetMemoryFdKHR")
             );
         }
+        if (dev.supports_push_descriptor) {
+            dev.pfn_cmd_push_descriptor_set = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
+                vkGetDeviceProcAddr(dev.device, "vkCmdPushDescriptorSetKHR")
+            );
+        }
+        if (dev.supports_external_memory_host) {
+            dev.pfn_get_memory_host_pointer_props = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
+                vkGetDeviceProcAddr(dev.device, "vkGetMemoryHostPointerPropertiesEXT")
+            );
+        }
 
         dev.compute_mutex = std::make_unique<std::mutex>();
+        dev.compute_async_mutex = std::make_unique<std::mutex>();
         dev.transfer_mutex = std::make_unique<std::mutex>();
 
         // Create command pools
@@ -316,6 +387,32 @@ VkResult DeviceManager::initialize(
             return res;
         }
 
+        // Create per-device VkPipelineCache (with optional disk cache via VKPOOL_PIPELINE_CACHE_DIR)
+        {
+            std::vector<uint8_t> cached_blob;
+            if (const char* cache_dir = std::getenv("VKPOOL_PIPELINE_CACHE_DIR")) {
+                if (*cache_dir) {
+                    const std::string path = std::string(cache_dir) + "/vkpool_pc_" +
+                        std::to_string(dev.properties.vendorID) + "_" +
+                        std::to_string(dev.properties.deviceID) + ".bin";
+                    std::ifstream in(path, std::ios::binary | std::ios::ate);
+                    if (in.is_open()) {
+                        const auto sz = in.tellg();
+                        if (sz > 0) {
+                            cached_blob.resize(static_cast<size_t>(sz));
+                            in.seekg(0, std::ios::beg);
+                            in.read(reinterpret_cast<char*>(cached_blob.data()), sz);
+                        }
+                    }
+                }
+            }
+            VkPipelineCacheCreateInfo pcci{};
+            pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+            pcci.initialDataSize = cached_blob.size();
+            pcci.pInitialData = cached_blob.empty() ? nullptr : cached_blob.data();
+            (void)vkCreatePipelineCache(dev.device, &pcci, nullptr, &dev.pipeline_cache);
+        }
+
         // Resolve canonical memory type indices
         dev.device_local_mem_type = find_memory_type(
             dev.memory_properties, ~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0
@@ -325,6 +422,14 @@ VkResult DeviceManager::initialize(
                 dev.memory_properties, ~0u, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0
             );
         }
+
+        dev.rebar_mem_type = find_memory_type(
+            dev.memory_properties,
+            ~0u,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            0
+        );
 
         dev.host_visible_coherent_mem_type = find_memory_type(
             dev.memory_properties,
@@ -339,6 +444,20 @@ VkResult DeviceManager::initialize(
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                 0
             );
+        }
+
+        // Prefer uncached write-combined (HOST_VISIBLE | HOST_COHERENT without HOST_CACHED) for CPU->GPU uploads
+        for (uint32_t m = 0; m < dev.memory_properties.memoryTypeCount; ++m) {
+            const auto flags = dev.memory_properties.memoryTypes[m].propertyFlags;
+            if ((flags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                    (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
+                !(flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+                dev.host_visible_wc_mem_type = m;
+                break;
+            }
+        }
+        if (dev.host_visible_wc_mem_type == UINT32_MAX) {
+            dev.host_visible_wc_mem_type = dev.host_visible_coherent_mem_type;
         }
 
         dev.host_cached_mem_type = find_memory_type(
@@ -358,6 +477,28 @@ void DeviceManager::shutdown() {
     for (auto& dev : devices_) {
         if (dev.device != VK_NULL_HANDLE) {
             vkDeviceWaitIdle(dev.device);
+            if (dev.pipeline_cache != VK_NULL_HANDLE) {
+                if (const char* cache_dir = std::getenv("VKPOOL_PIPELINE_CACHE_DIR")) {
+                    if (*cache_dir) {
+                        size_t sz = 0;
+                        if (vkGetPipelineCacheData(dev.device, dev.pipeline_cache, &sz, nullptr) == VK_SUCCESS &&
+                            sz > 0) {
+                            std::vector<uint8_t> blob(sz);
+                            if (vkGetPipelineCacheData(dev.device, dev.pipeline_cache, &sz, blob.data()) == VK_SUCCESS) {
+                                const std::string path = std::string(cache_dir) + "/vkpool_pc_" +
+                                    std::to_string(dev.properties.vendorID) + "_" +
+                                    std::to_string(dev.properties.deviceID) + ".bin";
+                                std::ofstream out(path, std::ios::binary | std::ios::trunc);
+                                if (out.is_open()) {
+                                    out.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(sz));
+                                }
+                            }
+                        }
+                    }
+                }
+                vkDestroyPipelineCache(dev.device, dev.pipeline_cache, nullptr);
+                dev.pipeline_cache = VK_NULL_HANDLE;
+            }
             if (dev.transfer_cmd_pool != VK_NULL_HANDLE) {
                 vkDestroyCommandPool(dev.device, dev.transfer_cmd_pool, nullptr);
             }

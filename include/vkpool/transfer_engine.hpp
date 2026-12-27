@@ -108,21 +108,41 @@ private:
         uint32_t cursor = 0;
     };
 
+    struct DmabufPeerSlot {
+        VkBuffer src_buf = VK_NULL_HANDLE;
+        VkDeviceMemory src_mem = VK_NULL_HANDLE;
+        VkBuffer dst_buf = VK_NULL_HANDLE;
+        VkDeviceMemory dst_mem = VK_NULL_HANDLE;
+        VkCommandBuffer src_cmd = VK_NULL_HANDLE;
+        VkFence src_fence = VK_NULL_HANDLE;
+        VkCommandBuffer dst_cmd = VK_NULL_HANDLE;
+        VkFence dst_fence = VK_NULL_HANDLE;
+    };
+
+    static constexpr uint32_t kP2pRingDepth = 2;
+
     struct DmabufPeerChannel {
         uint32_t src_device = 0;
         uint32_t dst_device = 0;
         bool attempted = false;
         bool supported = false;
         size_t capacity_bytes = 0;
-        VkBuffer src_buf = VK_NULL_HANDLE;
-        VkDeviceMemory src_mem = VK_NULL_HANDLE;
-        VkBuffer dst_buf = VK_NULL_HANDLE;
-        VkDeviceMemory dst_mem = VK_NULL_HANDLE;
+        DmabufPeerSlot slots[kP2pRingDepth]{};
         std::unique_ptr<std::mutex> mutex;
     };
 
-    VkResult create_staging_ring(uint32_t device_idx);
+    VkResult create_staging_ring(uint32_t device_idx, DeviceStagingRing& out_ring, uint32_t preferred_mem_type);
     bool ensure_dmabuf_channel_locked(DmabufPeerChannel& ch);
+
+    /** Zero-copy DMA directly from/to page-aligned host pointers via VK_EXT_external_memory_host. */
+    bool try_host_ptr_dma(
+        uint32_t device_idx,
+        VkBuffer gpu_buffer,
+        size_t gpu_offset,
+        void* host_ptr,
+        size_t size_bytes,
+        bool is_upload
+    );
 
     /**
      * Attempt zero-copy Linux dma-buf P2P transfer using a persistent pre-exported
@@ -142,7 +162,8 @@ private:
     size_t chunk_bytes_ = 32 * 1024 * 1024;
     uint32_t ring_depth_ = 4;
     bool enable_dmabuf_p2p_ = true;
-    std::vector<DeviceStagingRing> rings_;
+    std::vector<DeviceStagingRing> rings_;        // HOST_CACHED for downloads & cross-GPU reads
+    std::vector<DeviceStagingRing> upload_rings_; // Optional write-combined ring for CPU->GPU uploads
     std::vector<DmabufPeerChannel> p2p_channels_;
 
     std::atomic<uint64_t> cross_gpu_transfers_{0};

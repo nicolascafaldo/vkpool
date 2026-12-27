@@ -169,4 +169,14 @@ vkpool_result_t vkpool_dispatch_spirv(
     );
 }
 
+vkpool_result_t vkpool_begin_batch(vkpool_context_t ctx) {
+    if (!ctx) return VKPOOL_ERR_INVALID_ARG;
+    return ctx->engine.begin_batch();
+}
+
+vkpool_result_t vkpool_end_batch(vkpool_context_t ctx) {
+    if (!ctx) return VKPOOL_ERR_INVALID_ARG;
+    return ctx->engine.end_batch();
+}
+
 } // extern "C"

@@ -9,8 +9,16 @@ DispatchPlan DispatchRouter::plan_dispatch(
     uint32_t device_count,
     const std::vector<DispatchOperand>& operands
 ) {
+    return plan_dispatch(device_count, operands.data(), operands.size());
+}
+
+DispatchPlan DispatchRouter::plan_dispatch(
+    uint32_t device_count,
+    const DispatchOperand* operands,
+    size_t operand_count
+) {
     DispatchPlan plan{};
-    if (device_count == 0 || operands.empty()) {
+    if (device_count == 0 || !operands || operand_count == 0) {
         plan.target_device = 0;
         plan.is_purely_local = true;
         return plan;
@@ -19,8 +27,16 @@ DispatchPlan DispatchRouter::plan_dispatch(
     // Score each GPU by weighted byte residency.
     // Pinned weights receive a 10x gravity multiplier so compute dispatches
     // ALWAYS run where the model weights live and never drag huge weights across PCIe.
-    std::vector<uint64_t> scores(device_count, 0);
-    for (const auto& op : operands) {
+    uint64_t inline_scores[16] = {};
+    std::vector<uint64_t> heap_scores;
+    uint64_t* scores = inline_scores;
+    if (device_count > 16) {
+        heap_scores.assign(device_count, 0);
+        scores = heap_scores.data();
+    }
+
+    for (size_t i = 0; i < operand_count; ++i) {
+        const auto& op = operands[i];
         if (op.home_device < 0 || static_cast<uint32_t>(op.home_device) >= device_count) {
             continue;
         }
@@ -48,14 +64,14 @@ DispatchPlan DispatchRouter::plan_dispatch(
     plan.target_device = best_dev;
     plan.is_purely_local = true;
 
-    for (uint32_t i = 0; i < operands.size(); ++i) {
+    for (size_t i = 0; i < operand_count; ++i) {
         const auto& op = operands[i];
         if (op.home_device != static_cast<int32_t>(best_dev)) {
             plan.is_purely_local = false;
-            plan.operands_to_stage_in.push_back(i);
+            plan.operands_to_stage_in.push_back(static_cast<uint32_t>(i));
             plan.estimated_transfer_bytes += op.size_bytes;
             if (op.is_written) {
-                plan.operands_to_sync_out.push_back(i);
+                plan.operands_to_sync_out.push_back(static_cast<uint32_t>(i));
                 plan.estimated_transfer_bytes += op.size_bytes;
             }
         }

@@ -67,6 +67,48 @@ TensorParallelEngine::TensorParallelEngine(DeviceManager* devices, TransferEngin
         VkFenceCreateInfo fci{};
         fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         vkCreateFence(dev.device, &fci, nullptr, &slot.fence);
+
+        // Pre-allocate persistently mapped host-cached buffer for fast All-Reduce
+        VkBufferCreateInfo rbci{};
+        rbci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        rbci.size = kFastReduceBytes;
+        rbci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        rbci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(dev.device, &rbci, nullptr, &slot.reduce_buf) == VK_SUCCESS) {
+            VkMemoryRequirements req{};
+            vkGetBufferMemoryRequirements(dev.device, slot.reduce_buf, &req);
+            uint32_t mtype = DeviceManager::find_memory_type(
+                dev.memory_properties, req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+            );
+            if (mtype == UINT32_MAX) {
+                mtype = DeviceManager::find_memory_type(
+                    dev.memory_properties, req.memoryTypeBits,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0
+                );
+            }
+            if (mtype != UINT32_MAX) {
+                VkMemoryAllocateInfo mai{};
+                mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                mai.allocationSize = req.size;
+                mai.memoryTypeIndex = mtype;
+                if (vkAllocateMemory(dev.device, &mai, nullptr, &slot.reduce_mem) == VK_SUCCESS &&
+                    vkBindBufferMemory(dev.device, slot.reduce_buf, slot.reduce_mem, 0) == VK_SUCCESS &&
+                    vkMapMemory(dev.device, slot.reduce_mem, 0, kFastReduceBytes, 0, &slot.reduce_mapped) == VK_SUCCESS) {
+                    VkCommandBufferAllocateInfo rcbai{};
+                    rcbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+                    rcbai.commandPool = dev.transfer_cmd_pool;
+                    rcbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                    rcbai.commandBufferCount = 1;
+                    {
+                        std::lock_guard<std::mutex> tl(*dev.transfer_mutex);
+                        (void)vkAllocateCommandBuffers(dev.device, &rcbai, &slot.reduce_cmd);
+                    }
+                    (void)vkCreateFence(dev.device, &fci, nullptr, &slot.reduce_fence);
+                }
+            }
+        }
     }
 
     workers_.reserve(n);
@@ -74,20 +116,27 @@ TensorParallelEngine::TensorParallelEngine(DeviceManager* devices, TransferEngin
         workers_.emplace_back([this, i]() {
             uint64_t seen_gen = 0;
             while (true) {
-                std::function<void(uint32_t)> task;
-                {
-                    std::unique_lock<std::mutex> lock(work_mu_);
-                    work_cv_.wait(lock, [&]() { return stop_workers_ || task_gen_ > seen_gen; });
-                    if (stop_workers_) break;
-                    seen_gen = task_gen_;
-                    task = current_task_;
-                }
-                if (task) task(i);
-                {
-                    std::lock_guard<std::mutex> lock(work_mu_);
-                    if (workers_remaining_ > 0 && --workers_remaining_ == 0) {
-                        done_cv_.notify_one();
+                // Spin briefly for low-latency token-gen barriers, then sleep via C++20 atomic::wait
+                uint64_t gen = task_gen_.load(std::memory_order_acquire);
+                if (gen == seen_gen) {
+                    for (int spin = 0; spin < 2048; ++spin) {
+#if defined(__x86_64__) || defined(_M_X64)
+                        __builtin_ia32_pause();
+#endif
+                        gen = task_gen_.load(std::memory_order_acquire);
+                        if (gen != seen_gen || stop_workers_.load(std::memory_order_relaxed)) break;
                     }
+                    while (gen == seen_gen && !stop_workers_.load(std::memory_order_acquire)) {
+                        task_gen_.wait(seen_gen, std::memory_order_acquire);
+                        gen = task_gen_.load(std::memory_order_acquire);
+                    }
+                }
+                if (stop_workers_.load(std::memory_order_acquire)) break;
+                seen_gen = gen;
+                const auto* task = current_task_;
+                if (task && *task) (*task)(i);
+                if (workers_remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    workers_remaining_.notify_one();
                 }
             }
         });
@@ -95,11 +144,9 @@ TensorParallelEngine::TensorParallelEngine(DeviceManager* devices, TransferEngin
 }
 
 TensorParallelEngine::~TensorParallelEngine() {
-    {
-        std::lock_guard<std::mutex> lock(work_mu_);
-        stop_workers_ = true;
-    }
-    work_cv_.notify_all();
+    stop_workers_.store(true, std::memory_order_release);
+    task_gen_.fetch_add(1, std::memory_order_acq_rel);
+    task_gen_.notify_all();
     for (auto& w : workers_) {
         if (w.joinable()) w.join();
     }
@@ -126,6 +173,14 @@ TensorParallelEngine::~TensorParallelEngine() {
             auto& dev = devices_->device(i);
             auto& slot = exec_slots_[i];
             if (dev.device == VK_NULL_HANDLE) continue;
+            if (slot.reduce_fence != VK_NULL_HANDLE) vkDestroyFence(dev.device, slot.reduce_fence, nullptr);
+            if (slot.reduce_cmd != VK_NULL_HANDLE) {
+                vkFreeCommandBuffers(dev.device, dev.transfer_cmd_pool, 1, &slot.reduce_cmd);
+            }
+            if (slot.reduce_mapped) vkUnmapMemory(dev.device, slot.reduce_mem);
+            if (slot.reduce_buf != VK_NULL_HANDLE) vkDestroyBuffer(dev.device, slot.reduce_buf, nullptr);
+            if (slot.reduce_mem != VK_NULL_HANDLE) vkFreeMemory(dev.device, slot.reduce_mem, nullptr);
+
             if (slot.fence != VK_NULL_HANDLE) vkDestroyFence(dev.device, slot.fence, nullptr);
             if (slot.cmd != VK_NULL_HANDLE) {
                 vkFreeCommandBuffers(dev.device, dev.compute_cmd_pool, 1, &slot.cmd);
@@ -138,12 +193,24 @@ TensorParallelEngine::~TensorParallelEngine() {
 
 void TensorParallelEngine::run_parallel_on_workers(const std::function<void(uint32_t)>& fn) {
     if (workers_.empty()) return;
-    std::unique_lock<std::mutex> lock(work_mu_);
-    current_task_ = fn;
-    workers_remaining_ = static_cast<uint32_t>(workers_.size());
-    ++task_gen_;
-    work_cv_.notify_all();
-    done_cv_.wait(lock, [&]() { return workers_remaining_ == 0; });
+    std::lock_guard<std::mutex> clock(caller_mu_);
+    current_task_ = &fn;
+    workers_remaining_.store(static_cast<uint32_t>(workers_.size()), std::memory_order_release);
+    task_gen_.fetch_add(1, std::memory_order_acq_rel);
+    task_gen_.notify_all();
+
+    uint32_t rem = workers_remaining_.load(std::memory_order_acquire);
+    for (int spin = 0; spin < 4096 && rem > 0; ++spin) {
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#endif
+        rem = workers_remaining_.load(std::memory_order_acquire);
+    }
+    while (rem > 0) {
+        workers_remaining_.wait(rem, std::memory_order_acquire);
+        rem = workers_remaining_.load(std::memory_order_acquire);
+    }
+    current_task_ = nullptr;
 }
 
 VkResult TensorParallelEngine::get_or_create_pipeline(
@@ -187,6 +254,10 @@ VkResult TensorParallelEngine::get_or_create_pipeline(
 
     VkDescriptorSetLayoutCreateInfo dslci{};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    if (dev.supports_push_descriptor && dev.pfn_cmd_push_descriptor_set) {
+        dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+        cp.uses_push_descriptor = true;
+    }
     dslci.bindingCount = binding_count;
     dslci.pBindings = bindings.data();
     if (res == VK_SUCCESS) res = vkCreateDescriptorSetLayout(dev.device, &dslci, nullptr, &cp.dsl);
@@ -209,7 +280,7 @@ VkResult TensorParallelEngine::get_or_create_pipeline(
     cpci.stage.module = cp.sm;
     cpci.stage.pName = entry_point;
     cpci.layout = cp.pl;
-    if (res == VK_SUCCESS) res = vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &cpci, nullptr, &cp.pipe);
+    if (res == VK_SUCCESS) res = vkCreateComputePipelines(dev.device, dev.pipeline_cache, 1, &cpci, nullptr, &cp.pipe);
 
     if (res != VK_SUCCESS) {
         if (cp.pipe != VK_NULL_HANDLE) vkDestroyPipeline(dev.device, cp.pipe, nullptr);
@@ -221,7 +292,15 @@ VkResult TensorParallelEngine::get_or_create_pipeline(
 
     {
         std::lock_guard<std::mutex> lock(pipe_cache_mu_);
-        pipe_cache_[key] = cp;
+        auto [it, inserted] = pipe_cache_.emplace(key, cp);
+        if (!inserted) {
+            if (cp.pipe != VK_NULL_HANDLE) vkDestroyPipeline(dev.device, cp.pipe, nullptr);
+            if (cp.pl != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev.device, cp.pl, nullptr);
+            if (cp.dsl != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(dev.device, cp.dsl, nullptr);
+            if (cp.sm != VK_NULL_HANDLE) vkDestroyShaderModule(dev.device, cp.sm, nullptr);
+            *out_cp = it->second;
+            return VK_SUCCESS;
+        }
     }
     *out_cp = cp;
     return VK_SUCCESS;
@@ -364,7 +443,13 @@ vkpool_result_t TensorParallelEngine::dispatch_parallel_spirv(
 
     const uint32_t n = devices_->device_count();
     const uint32_t binding_count = static_cast<uint32_t>(tensors.size());
-    std::vector<VkResult> results(n, VK_SUCCESS);
+    VkResult inline_results[16] = {};
+    std::vector<VkResult> heap_results;
+    VkResult* results = inline_results;
+    if (n > 16) {
+        heap_results.assign(n, VK_SUCCESS);
+        results = heap_results.data();
+    }
 
     run_parallel_on_workers([&](uint32_t d) {
         auto& dev = devices_->device(d);
@@ -374,33 +459,39 @@ vkpool_result_t TensorParallelEngine::dispatch_parallel_spirv(
         VkResult res = get_or_create_pipeline(
             d, spirv_code, spirv_byte_size, entry_point, binding_count, push_constant_bytes, &cp
         );
-        if (res == VK_SUCCESS) {
-            res = vkResetDescriptorPool(dev.device, slot.dpool, 0);
-        }
 
         VkDescriptorSet dset = VK_NULL_HANDLE;
-        if (res == VK_SUCCESS) {
-            VkDescriptorSetAllocateInfo dsai{};
-            dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-            dsai.descriptorPool = slot.dpool;
-            dsai.descriptorSetCount = 1;
-            dsai.pSetLayouts = &cp.dsl;
-            res = vkAllocateDescriptorSets(dev.device, &dsai, &dset);
+        if (res == VK_SUCCESS && !cp.uses_push_descriptor) {
+            res = vkResetDescriptorPool(dev.device, slot.dpool, 0);
+            if (res == VK_SUCCESS) {
+                VkDescriptorSetAllocateInfo dsai{};
+                dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                dsai.descriptorPool = slot.dpool;
+                dsai.descriptorSetCount = 1;
+                dsai.pSetLayouts = &cp.dsl;
+                res = vkAllocateDescriptorSets(dev.device, &dsai, &dset);
+            }
         }
 
         if (res == VK_SUCCESS) {
-            std::vector<VkDescriptorBufferInfo> dbis(binding_count);
-            std::vector<VkWriteDescriptorSet> writes(binding_count);
+            slot.scratch_dbi.resize(binding_count);
+            slot.scratch_writes.resize(binding_count);
             for (uint32_t b = 0; b < binding_count; ++b) {
-                dbis[b] = VkDescriptorBufferInfo{ tensors[b]->buffers[d], 0, tensors[b]->shard_bytes };
-                writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                writes[b].dstSet = dset;
-                writes[b].dstBinding = b;
-                writes[b].descriptorCount = 1;
-                writes[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                writes[b].pBufferInfo = &dbis[b];
+                slot.scratch_dbi[b] = VkDescriptorBufferInfo{ tensors[b]->buffers[d], 0, tensors[b]->shard_bytes };
+                slot.scratch_writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                slot.scratch_writes[b].pNext = nullptr;
+                slot.scratch_writes[b].dstSet = dset;
+                slot.scratch_writes[b].dstBinding = b;
+                slot.scratch_writes[b].dstArrayElement = 0;
+                slot.scratch_writes[b].descriptorCount = 1;
+                slot.scratch_writes[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                slot.scratch_writes[b].pImageInfo = nullptr;
+                slot.scratch_writes[b].pBufferInfo = &slot.scratch_dbi[b];
+                slot.scratch_writes[b].pTexelBufferView = nullptr;
             }
-            vkUpdateDescriptorSets(dev.device, binding_count, writes.data(), 0, nullptr);
+            if (!cp.uses_push_descriptor) {
+                vkUpdateDescriptorSets(dev.device, binding_count, slot.scratch_writes.data(), 0, nullptr);
+            }
 
             std::lock_guard<std::mutex> qlock(*dev.compute_mutex);
             VkCommandBufferBeginInfo bi{};
@@ -409,7 +500,14 @@ vkpool_result_t TensorParallelEngine::dispatch_parallel_spirv(
             vkResetCommandBuffer(slot.cmd, 0);
             vkBeginCommandBuffer(slot.cmd, &bi);
             vkCmdBindPipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cp.pipe);
-            vkCmdBindDescriptorSets(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cp.pl, 0, 1, &dset, 0, nullptr);
+            if (cp.uses_push_descriptor) {
+                dev.pfn_cmd_push_descriptor_set(
+                    slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cp.pl,
+                    0, binding_count, slot.scratch_writes.data()
+                );
+            } else {
+                vkCmdBindDescriptorSets(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cp.pl, 0, 1, &dset, 0, nullptr);
+            }
             if (push_constants && push_constant_bytes > 0) {
                 vkCmdPushConstants(slot.cmd, cp.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_constant_bytes, push_constants);
             }
@@ -429,8 +527,8 @@ vkpool_result_t TensorParallelEngine::dispatch_parallel_spirv(
         results[d] = res;
     });
 
-    for (VkResult r : results) {
-        if (r != VK_SUCCESS) return VKPOOL_ERR_VULKAN;
+    for (uint32_t d = 0; d < n; ++d) {
+        if (results[d] != VK_SUCCESS) return VKPOOL_ERR_VULKAN;
     }
     return VKPOOL_OK;
 }
@@ -446,6 +544,120 @@ vkpool_result_t TensorParallelEngine::all_reduce_f32(
 
     const size_t n = tensor.buffers.size();
     const size_t bytes = float_count * sizeof(float);
+
+    // Fast zero-copy mapped path for hidden states <= kFastReduceBytes (4 MiB)
+    bool use_fast = (bytes <= kFastReduceBytes && n <= exec_slots_.size());
+    if (use_fast) {
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t d = tensor.device_indices[i];
+            if (d >= exec_slots_.size() || !exec_slots_[d].reduce_mapped ||
+                exec_slots_[d].reduce_cmd == VK_NULL_HANDLE || exec_slots_[d].reduce_fence == VK_NULL_HANDLE) {
+                use_fast = false;
+                break;
+            }
+        }
+    }
+
+    if (use_fast) {
+        VkResult fast_res[16] = {};
+        std::vector<VkResult> heap_fast;
+        VkResult* res_arr = (n <= 16) ? fast_res : (heap_fast.assign(n, VK_SUCCESS), heap_fast.data());
+
+        // 1. Parallel GPU -> persistently mapped host-cached buffer copy
+        run_parallel_on_workers([&](uint32_t i) {
+            if (i >= n) return;
+            const uint32_t d = tensor.device_indices[i];
+            auto& dev = devices_->device(d);
+            auto& slot = exec_slots_[d];
+
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkResetCommandBuffer(slot.reduce_cmd, 0);
+            vkBeginCommandBuffer(slot.reduce_cmd, &bi);
+            VkBufferCopy reg{ 0, 0, bytes };
+            vkCmdCopyBuffer(slot.reduce_cmd, tensor.buffers[i], slot.reduce_buf, 1, &reg);
+            vkEndCommandBuffer(slot.reduce_cmd);
+
+            vkResetFences(dev.device, 1, &slot.reduce_fence);
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &slot.reduce_cmd;
+            VkResult r = VK_SUCCESS;
+            {
+                std::lock_guard<std::mutex> ql(*dev.transfer_mutex);
+                r = vkQueueSubmit(dev.transfer_queue, 1, &si, slot.reduce_fence);
+            }
+            if (r == VK_SUCCESS) {
+                r = vkWaitForFences(dev.device, 1, &slot.reduce_fence, VK_TRUE, UINT64_MAX);
+            }
+            res_arr[i] = r;
+        });
+        for (size_t i = 0; i < n; ++i) {
+            if (res_arr[i] != VK_SUCCESS) return VKPOOL_ERR_VULKAN;
+        }
+
+        // 2. Reduce in-place directly into slot 0's mapped buffer (zero intermediate memcpy!)
+        float* __restrict__ dst = static_cast<float*>(exec_slots_[tensor.device_indices[0]].reduce_mapped);
+        for (size_t s = 1; s < n; ++s) {
+            const float* __restrict__ src = static_cast<const float*>(exec_slots_[tensor.device_indices[s]].reduce_mapped);
+            if (op == AllReduceOp::Max) {
+                for (size_t k = 0; k < float_count; ++k) {
+                    dst[k] = std::max(dst[k], src[k]);
+                }
+            } else {
+                for (size_t k = 0; k < float_count; ++k) {
+                    dst[k] += src[k];
+                }
+            }
+        }
+        if (op == AllReduceOp::Mean && n > 1) {
+            const float inv = 1.0f / static_cast<float>(n);
+            for (size_t k = 0; k < float_count; ++k) {
+                dst[k] *= inv;
+            }
+        }
+        for (size_t s = 1; s < n; ++s) {
+            std::memcpy(exec_slots_[tensor.device_indices[s]].reduce_mapped, dst, bytes);
+        }
+
+        // 3. Parallel persistently mapped buffer -> GPU shard copy
+        run_parallel_on_workers([&](uint32_t i) {
+            if (i >= n) return;
+            const uint32_t d = tensor.device_indices[i];
+            auto& dev = devices_->device(d);
+            auto& slot = exec_slots_[d];
+
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkResetCommandBuffer(slot.reduce_cmd, 0);
+            vkBeginCommandBuffer(slot.reduce_cmd, &bi);
+            VkBufferCopy reg{ 0, 0, bytes };
+            vkCmdCopyBuffer(slot.reduce_cmd, slot.reduce_buf, tensor.buffers[i], 1, &reg);
+            vkEndCommandBuffer(slot.reduce_cmd);
+
+            vkResetFences(dev.device, 1, &slot.reduce_fence);
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &slot.reduce_cmd;
+            VkResult r = VK_SUCCESS;
+            {
+                std::lock_guard<std::mutex> ql(*dev.transfer_mutex);
+                r = vkQueueSubmit(dev.transfer_queue, 1, &si, slot.reduce_fence);
+            }
+            if (r == VK_SUCCESS) {
+                r = vkWaitForFences(dev.device, 1, &slot.reduce_fence, VK_TRUE, UINT64_MAX);
+            }
+            res_arr[i] = r;
+        });
+        for (size_t i = 0; i < n; ++i) {
+            if (res_arr[i] != VK_SUCCESS) return VKPOOL_ERR_VULKAN;
+        }
+        return VKPOOL_OK;
+    }
 
     if (partials_scratch_.size() < n) partials_scratch_.resize(n);
     for (size_t i = 0; i < n; ++i) {

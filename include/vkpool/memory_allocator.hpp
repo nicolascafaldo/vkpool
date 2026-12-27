@@ -71,6 +71,8 @@ struct VirtualBuffer {
     struct ShadowCopy {
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceSize memory_offset = 0;
+        bool owns_memory = true;
     };
 
     vkpool_buffer_id_t id = 0;
@@ -90,6 +92,8 @@ struct VirtualBuffer {
     /** Real Vulkan backing on `home_device` (or device 0 for host-overflow). */
     VkBuffer vk_buffer = VK_NULL_HANDLE;
     VkDeviceMemory vk_memory = VK_NULL_HANDLE;
+    VkDeviceSize memory_offset = 0;
+    bool owns_memory = true;
     void* host_mapped_ptr = nullptr;
     bool is_pinned_weight = false;
 
