@@ -13,11 +13,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -98,6 +102,7 @@ struct InstanceState {
     VkInstance instance = VK_NULL_HANDLE;
     InstanceDispatch next{};
     bool enumerated = false;
+    bool bypass = false;
     std::vector<MemberPhysicalDevice> members;
     VkPhysicalDevice virtual_phys = VK_NULL_HANDLE;
 };
@@ -1861,6 +1866,183 @@ VkResult execute_secondary_dispatch_indirect(
 // Intercepted Instance Functions
 // ---------------------------------------------------------------------------
 
+static std::string json_extract_scalar(const std::string& json, const std::string& key) {
+    const std::string pat = "\"" + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return "";
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return "";
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r')) {
+        ++pos;
+    }
+    if (pos >= json.size()) return "";
+    if (json[pos] == '"') {
+        size_t end = json.find('"', pos + 1);
+        return (end != std::string::npos) ? json.substr(pos + 1, end - pos - 1) : "";
+    }
+    size_t end = pos;
+    while (end < json.size() && json[end] != ',' && json[end] != '}' && json[end] != '\n' && json[end] != '\r') {
+        ++end;
+    }
+    std::string val = json.substr(pos, end - pos);
+    while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
+    return val;
+}
+
+static std::vector<std::string> json_extract_string_array(const std::string& json, const std::string& key) {
+    std::vector<std::string> out;
+    const std::string pat = "\"" + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return out;
+    size_t lb = json.find('[', pos + pat.size());
+    if (lb == std::string::npos) return out;
+    size_t rb = json.find(']', lb + 1);
+    if (rb == std::string::npos) return out;
+    size_t i = lb + 1;
+    while (i < rb) {
+        size_t q1 = json.find('"', i);
+        if (q1 == std::string::npos || q1 >= rb) break;
+        size_t q2 = json.find('"', q1 + 1);
+        if (q2 == std::string::npos || q2 >= rb) break;
+        if (q2 > q1 + 1) out.push_back(json.substr(q1 + 1, q2 - q1 - 1));
+        i = q2 + 1;
+    }
+    return out;
+}
+
+static bool matches_app_list(
+    const std::vector<std::string>& list,
+    const std::string& comm,
+    const std::string& exe_path,
+    const std::string& exe_base
+) {
+    for (const auto& entry : list) {
+        if (entry.empty()) continue;
+        if (entry == comm || entry == exe_base || entry == exe_path) return true;
+    }
+    return false;
+}
+
+static void append_layer_log(const std::string& log_path, const std::string& msg) {
+    if (log_path.empty()) return;
+    const size_t slash = log_path.rfind('/');
+    if (slash != std::string::npos && slash > 0) {
+        std::string dir = log_path.substr(0, slash);
+        for (size_t i = 1; i <= dir.size(); ++i) {
+            if (i == dir.size() || dir[i] == '/') {
+                std::string sub = dir.substr(0, i);
+                if (!sub.empty()) mkdir(sub.c_str(), 0755);
+            }
+        }
+    }
+    std::ofstream out(log_path, std::ios::app);
+    if (!out.is_open()) return;
+    std::time_t now = std::time(nullptr);
+    std::tm tm_now{};
+    localtime_r(&now, &tm_now);
+    char tbuf[32]{};
+    std::strftime(tbuf, sizeof(tbuf), "%Y-%m-%dT%H:%M:%S", &tm_now);
+    out << "[" << tbuf << "] [layer pid=" << static_cast<long>(getpid()) << "] " << msg << "\n";
+}
+
+static bool apply_layer_config_and_check_bypass() {
+    if (const char* dis = std::getenv("VKPOOL_DISABLE"); dis && std::strcmp(dis, "1") == 0) {
+        return true;
+    }
+    const bool force_enable =
+        (std::getenv("VKPOOL_FORCE_ENABLE") && std::strcmp(std::getenv("VKPOOL_FORCE_ENABLE"), "1") == 0);
+
+    std::string cfg_path;
+    if (const char* env_cfg = std::getenv("VKPOOL_CONFIG"); env_cfg && env_cfg[0] != '\0') {
+        cfg_path = env_cfg;
+    } else if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && xdg[0] != '\0') {
+        cfg_path = std::string(xdg) + "/vkpool/config.json";
+    } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        cfg_path = std::string(home) + "/.config/vkpool/config.json";
+    }
+
+    std::ifstream f(cfg_path);
+    if (!f.is_open() && cfg_path != "/etc/vkpool/config.json") {
+        f.open("/etc/vkpool/config.json");
+    }
+    if (!f.is_open()) {
+        return false; // No config file -> default active
+    }
+    std::string json((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+
+    // Determine process identity
+    std::string comm;
+    {
+        std::ifstream cf("/proc/self/comm");
+        if (cf.is_open()) std::getline(cf, comm);
+    }
+    std::string exe_path;
+    std::string exe_base;
+    {
+        char buf[4096]{};
+        ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+        if (n > 0) {
+            exe_path.assign(buf, static_cast<size_t>(n));
+            size_t sl = exe_path.rfind('/');
+            exe_base = (sl != std::string::npos) ? exe_path.substr(sl + 1) : exe_path;
+        }
+    }
+
+    const std::string enabled_s = json_extract_scalar(json, "enabled");
+    const std::string mode = json_extract_scalar(json, "mode");
+    const auto allowlist = json_extract_string_array(json, "allowlist");
+    const auto denylist = json_extract_string_array(json, "denylist");
+
+    bool bypass = false;
+    if (!force_enable) {
+        if (enabled_s == "false" || mode == "disabled") {
+            bypass = true;
+        } else if (mode == "allowlist") {
+            bypass = !matches_app_list(allowlist, comm, exe_path, exe_base);
+        } else if (mode == "denylist" || mode.empty()) {
+            if (matches_app_list(denylist, comm, exe_path, exe_base)) bypass = true;
+        }
+    }
+
+    auto set_default_env = [&](const char* env_name, const std::string& val) {
+        if (!val.empty()) setenv(env_name, val.c_str(), 0);
+    };
+    const std::string wm = json_extract_scalar(json, "watermark");
+    const std::string ho = json_extract_scalar(json, "host_overflow");
+    const std::string mp = json_extract_scalar(json, "memory_priority");
+    const std::string p2p = json_extract_scalar(json, "dmabuf_p2p");
+    const std::string sim = json_extract_scalar(json, "simulate_multi_gpu");
+    const std::string cdir = json_extract_scalar(json, "cache_dir");
+    set_default_env("VKPOOL_WATERMARK", wm);
+    if (ho == "true" || ho == "1") set_default_env("VKPOOL_HOST_OVERFLOW", "1");
+    else if (ho == "false" || ho == "0") set_default_env("VKPOOL_HOST_OVERFLOW", "0");
+    if (mp == "true" || mp == "1") set_default_env("VKPOOL_MEMORY_PRIORITY", "1");
+    else if (mp == "false" || mp == "0") set_default_env("VKPOOL_MEMORY_PRIORITY", "0");
+    if (p2p == "true" || p2p == "1") set_default_env("VKPOOL_DMABUF_P2P", "1");
+    else if (p2p == "false" || p2p == "0") set_default_env("VKPOOL_DMABUF_P2P", "0");
+    if (!sim.empty() && sim != "0") set_default_env("VKPOOL_SIMULATE_MULTI_GPU", sim);
+    set_default_env("VKPOOL_CACHE_DIR", cdir);
+
+    const std::string log_en = json_extract_scalar(json, "log_enabled");
+    if (log_en == "true" || log_en == "1") {
+        std::string log_path = json_extract_scalar(json, "log_file");
+        if (log_path.empty()) {
+            if (const char* xdg_state = std::getenv("XDG_STATE_HOME"); xdg_state && xdg_state[0] != '\0') {
+                log_path = std::string(xdg_state) + "/vkpool/vkpool.log";
+            } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+                log_path = std::string(home) + "/.local/state/vkpool/vkpool.log";
+            }
+        }
+        append_layer_log(
+            log_path,
+            std::string(bypass ? "BYPASS" : "ATTACH") + " app='" +
+                (!exe_base.empty() ? exe_base : comm) + "' mode=" + (mode.empty() ? "all" : mode)
+        );
+    }
+    return bypass;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateInstance(
     const VkInstanceCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator,
@@ -1886,11 +2068,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateInstance(
     auto next_create = reinterpret_cast<PFN_vkCreateInstance>(next_gipa(VK_NULL_HANDLE, "vkCreateInstance"));
     if (!next_create) return VK_ERROR_INITIALIZATION_FAILED;
 
+    const bool bypass = apply_layer_config_and_check_bypass();
+
     VkResult res = next_create(pCreateInfo, pAllocator, pInstance);
     if (res != VK_SUCCESS) return res;
 
     auto state = std::make_unique<InstanceState>();
     state->instance = *pInstance;
+    state->bypass = bypass;
     state->next.GetInstanceProcAddr = next_gipa;
     state->next.DestroyInstance =
         reinterpret_cast<PFN_vkDestroyInstance>(next_gipa(*pInstance, "vkDestroyInstance"));
@@ -1951,6 +2136,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_EnumeratePhysicalDevices(
     InstanceState* inst = get_instance_state(instance);
     if (!inst) return VK_ERROR_INITIALIZATION_FAILED;
 
+    if (inst->bypass) {
+        return inst->next.EnumeratePhysicalDevices(instance, pPhysicalDeviceCount, pPhysicalDevices);
+    }
+
     ensure_enumerated(inst);
     if (inst->virtual_phys == VK_NULL_HANDLE) {
         *pPhysicalDeviceCount = 0;
@@ -1975,6 +2164,10 @@ VKAPI_ATTR void VKAPI_CALL vkpool_GetPhysicalDeviceProperties(
 ) {
     InstanceState* inst = get_instance_state(physicalDevice);
     if (!inst) return;
+    if (inst->bypass) {
+        inst->next.GetPhysicalDeviceProperties(physicalDevice, pProperties);
+        return;
+    }
     ensure_enumerated(inst);
     inst->next.GetPhysicalDeviceProperties(physicalDevice, pProperties);
     patch_physical_device_properties(inst, pProperties);
@@ -1986,6 +2179,14 @@ VKAPI_ATTR void VKAPI_CALL vkpool_GetPhysicalDeviceProperties2(
 ) {
     InstanceState* inst = get_instance_state(physicalDevice);
     if (!inst) return;
+    if (inst->bypass) {
+        if (inst->next.GetPhysicalDeviceProperties2) {
+            inst->next.GetPhysicalDeviceProperties2(physicalDevice, pProperties);
+        } else {
+            inst->next.GetPhysicalDeviceProperties(physicalDevice, &pProperties->properties);
+        }
+        return;
+    }
     ensure_enumerated(inst);
     if (inst->next.GetPhysicalDeviceProperties2) {
         inst->next.GetPhysicalDeviceProperties2(physicalDevice, pProperties);
@@ -2046,6 +2247,10 @@ VKAPI_ATTR void VKAPI_CALL vkpool_GetPhysicalDeviceFeatures(
 ) {
     InstanceState* inst = get_instance_state(physicalDevice);
     if (!inst || !pFeatures || !inst->next.GetPhysicalDeviceFeatures) return;
+    if (inst->bypass) {
+        inst->next.GetPhysicalDeviceFeatures(physicalDevice, pFeatures);
+        return;
+    }
     ensure_enumerated(inst);
     inst->next.GetPhysicalDeviceFeatures(physicalDevice, pFeatures);
     for (size_t i = 1; i < inst->members.size(); ++i) {
@@ -2066,6 +2271,14 @@ VKAPI_ATTR void VKAPI_CALL vkpool_GetPhysicalDeviceFeatures2(
 ) {
     InstanceState* inst = get_instance_state(physicalDevice);
     if (!inst || !pFeatures) return;
+    if (inst->bypass) {
+        if (inst->next.GetPhysicalDeviceFeatures2) {
+            inst->next.GetPhysicalDeviceFeatures2(physicalDevice, pFeatures);
+        } else if (inst->next.GetPhysicalDeviceFeatures) {
+            inst->next.GetPhysicalDeviceFeatures(physicalDevice, &pFeatures->features);
+        }
+        return;
+    }
     ensure_enumerated(inst);
     if (inst->next.GetPhysicalDeviceFeatures2) {
         inst->next.GetPhysicalDeviceFeatures2(physicalDevice, pFeatures);
@@ -2149,6 +2362,10 @@ VKAPI_ATTR void VKAPI_CALL vkpool_GetPhysicalDeviceMemoryProperties(
 ) {
     InstanceState* inst = get_instance_state(physicalDevice);
     if (!inst) return;
+    if (inst->bypass) {
+        inst->next.GetPhysicalDeviceMemoryProperties(physicalDevice, pMemoryProperties);
+        return;
+    }
     ensure_enumerated(inst);
     inst->next.GetPhysicalDeviceMemoryProperties(physicalDevice, pMemoryProperties);
     patch_memory_properties(inst, pMemoryProperties);
@@ -2160,6 +2377,14 @@ VKAPI_ATTR void VKAPI_CALL vkpool_GetPhysicalDeviceMemoryProperties2(
 ) {
     InstanceState* inst = get_instance_state(physicalDevice);
     if (!inst) return;
+    if (inst->bypass) {
+        if (inst->next.GetPhysicalDeviceMemoryProperties2) {
+            inst->next.GetPhysicalDeviceMemoryProperties2(physicalDevice, pMemoryProperties);
+        } else {
+            inst->next.GetPhysicalDeviceMemoryProperties(physicalDevice, &pMemoryProperties->memoryProperties);
+        }
+        return;
+    }
     ensure_enumerated(inst);
     if (inst->next.GetPhysicalDeviceMemoryProperties2) {
         inst->next.GetPhysicalDeviceMemoryProperties2(physicalDevice, pMemoryProperties);
@@ -2216,10 +2441,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateDevice(
 
     InstanceState* inst = get_instance_state(physicalDevice);
     if (!inst) return VK_ERROR_INITIALIZATION_FAILED;
-    ensure_enumerated(inst);
-
     auto next_create_dev = reinterpret_cast<PFN_vkCreateDevice>(next_gipa(inst->instance, "vkCreateDevice"));
     if (!next_create_dev) return VK_ERROR_INITIALIZATION_FAILED;
+
+    if (inst->bypass) {
+        return next_create_dev(physicalDevice, pCreateInfo, pAllocator, pDevice);
+    }
+
+    ensure_enumerated(inst);
 
     VkResult res = next_create_dev(physicalDevice, pCreateInfo, pAllocator, pDevice);
     if (res != VK_SUCCESS) return res;

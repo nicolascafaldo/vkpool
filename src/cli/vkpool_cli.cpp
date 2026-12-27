@@ -9,8 +9,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -19,7 +22,9 @@
 namespace {
 
 volatile std::sig_atomic_t g_serve_stop = 0;
+volatile std::sig_atomic_t g_serve_reload = 0;
 void handle_sig(int) { g_serve_stop = 1; }
+void handle_sighup(int) { g_serve_reload = 1; }
 
 void print_usage() {
     std::cout
@@ -29,6 +34,7 @@ void print_usage() {
         << "  vkpool-cli bench [size_mb]          Benchmark cross-GPU staging bandwidth (default 64 MiB)\n"
         << "  vkpool-cli bench-toks [layers]      Benchmark simulated tok/s (pipeline vs tensor-parallel All-Reduce)\n"
         << "  vkpool-cli serve [port]             Expose local Vulkan GPU pool over TCP (default 4577)\n"
+        << "  vkpool-cli daemon                   Run consolidated vkpool service (reads config.json, SIGHUP reload)\n"
         << "  vkpool-cli run -- <cmd> [args...]   Run any Vulkan app with VK_LAYER_VKPOOL_unified_vram\n"
         << "\nEnvironment Variables:\n"
         << "  VKPOOL_WATERMARK=0.90               Per-GPU fill watermark before spilling to next card\n"
@@ -210,6 +216,163 @@ int cmd_serve(uint16_t port) {
     return 0;
 }
 
+static std::string resolve_cfg_path() {
+    if (const char* env_cfg = std::getenv("VKPOOL_CONFIG"); env_cfg && env_cfg[0] != '\0') {
+        return env_cfg;
+    }
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && xdg[0] != '\0') {
+        return std::string(xdg) + "/vkpool/config.json";
+    }
+    if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        return std::string(home) + "/.config/vkpool/config.json";
+    }
+    return "/etc/vkpool/config.json";
+}
+
+static std::string resolve_log_path() {
+    if (const char* xdg = std::getenv("XDG_STATE_HOME"); xdg && xdg[0] != '\0') {
+        return std::string(xdg) + "/vkpool/vkpool.log";
+    }
+    if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        return std::string(home) + "/.local/state/vkpool/vkpool.log";
+    }
+    return "/tmp/vkpool.log";
+}
+
+static std::string read_json_scalar(const std::string& json, const std::string& key) {
+    const std::string pat = "\"" + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return "";
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return "";
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r')) {
+        ++pos;
+    }
+    if (pos >= json.size()) return "";
+    if (json[pos] == '"') {
+        size_t end = json.find('"', pos + 1);
+        return (end != std::string::npos) ? json.substr(pos + 1, end - pos - 1) : "";
+    }
+    size_t end = pos;
+    while (end < json.size() && json[end] != ',' && json[end] != '}' && json[end] != '\n' && json[end] != '\r') {
+        ++end;
+    }
+    std::string val = json.substr(pos, end - pos);
+    while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
+    return val;
+}
+
+static void append_daemon_log(const std::string& log_path, const std::string& msg) {
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(log_path).parent_path(), ec);
+    std::ofstream out(log_path, std::ios::app);
+    if (out.is_open()) {
+        std::time_t now = std::time(nullptr);
+        std::tm tm_now{};
+        localtime_r(&now, &tm_now);
+        char tbuf[32]{};
+        std::strftime(tbuf, sizeof(tbuf), "%Y-%m-%dT%H:%M:%S", &tm_now);
+        out << "[" << tbuf << "] [vkpoold] " << msg << "\n";
+    }
+    std::cout << "[vkpoold] " << msg << std::endl;
+}
+
+int cmd_daemon() {
+    std::signal(SIGINT, handle_sig);
+    std::signal(SIGTERM, handle_sig);
+    std::signal(SIGHUP, handle_sighup);
+
+    const std::string cfg_path = resolve_cfg_path();
+    std::string log_path = resolve_log_path();
+    append_daemon_log(log_path, "Daemon starting (config=" + cfg_path + ")");
+
+    vkpool_context_t ctx = nullptr;
+    std::unique_ptr<vkpool::NetPoolServer> server;
+    bool cur_serve = false;
+    uint16_t cur_port = 0;
+
+    auto apply_cfg = [&]() {
+        bool serve_en = false;
+        uint16_t port = 4577;
+        bool layer_en = true;
+        std::string mode = "all";
+        std::ifstream f(cfg_path);
+        if (f.is_open()) {
+            std::string json((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            if (read_json_scalar(json, "enabled") == "false") layer_en = false;
+            if (auto m = read_json_scalar(json, "mode"); !m.empty()) mode = m;
+            if (read_json_scalar(json, "serve_enabled") == "true") serve_en = true;
+            if (auto p = read_json_scalar(json, "serve_port"); !p.empty()) {
+                uint32_t parsed = static_cast<uint32_t>(std::strtoul(p.c_str(), nullptr, 10));
+                if (parsed > 0 && parsed <= 65535) port = static_cast<uint16_t>(parsed);
+            }
+            if (auto lp = read_json_scalar(json, "log_file"); !lp.empty()) log_path = lp;
+        }
+        append_daemon_log(
+            log_path,
+            std::string("Config loaded: layer=") + (layer_en ? "on" : "off") +
+                " mode=" + mode + " tcp_serve=" + (serve_en ? "on" : "off") +
+                " port=" + std::to_string(port)
+        );
+
+        if (serve_en != cur_serve || (serve_en && port != cur_port)) {
+            if (server) {
+                server->stop();
+                server.reset();
+            }
+            if (ctx) {
+                vkpool_destroy(ctx);
+                ctx = nullptr;
+            }
+            if (serve_en) {
+                vkpool_config_t cfg{};
+                vkpool_config_default(&cfg);
+                if (vkpool_create(&cfg, &ctx) == VKPOOL_OK) {
+                    server = std::make_unique<vkpool::NetPoolServer>(ctx);
+                    if (server->start("0.0.0.0", port)) {
+                        append_daemon_log(
+                            log_path,
+                            "TCP GPU pool server listening on 0.0.0.0:" +
+                                std::to_string(server->bound_port()) +
+                                " (" + std::to_string(vkpool_get_device_count(ctx)) + " GPUs)"
+                        );
+                    } else {
+                        append_daemon_log(log_path, "ERROR: Failed to bind TCP port " + std::to_string(port));
+                        server.reset();
+                        vkpool_destroy(ctx);
+                        ctx = nullptr;
+                    }
+                } else {
+                    append_daemon_log(log_path, "ERROR: vkpool_create failed for TCP server");
+                }
+            }
+            cur_serve = serve_en;
+            cur_port = port;
+        }
+    };
+
+    apply_cfg();
+    while (!g_serve_stop) {
+        if (g_serve_reload) {
+            g_serve_reload = 0;
+            apply_cfg();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+
+    if (server) {
+        server->stop();
+        server.reset();
+    }
+    if (ctx) {
+        vkpool_destroy(ctx);
+        ctx = nullptr;
+    }
+    append_daemon_log(log_path, "Daemon stopped cleanly");
+    return 0;
+}
+
 int cmd_bench_toks(uint32_t layers) {
     vkpool::DeviceManager dm;
     const uint32_t sim = std::getenv("VKPOOL_SIMULATE_MULTI_GPU")
@@ -289,6 +452,7 @@ int main(int argc, char** argv) {
         if (port == 0) port = 4577;
         return cmd_serve(port);
     }
+    if (sub == "daemon") return cmd_daemon();
     if (sub == "run") return cmd_run(argc, argv);
 
     print_usage();
