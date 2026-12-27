@@ -371,6 +371,124 @@ int main() {
         VKPOOL_CHECK(std::fabs(host_y[i] - expected) < 1e-4f);
     }
 
+    // --- Milestone 1 E2E: Features2 intersection, BindBufferMemory2, FillBuffer, UpdateBuffer, CopyBuffer2, DispatchIndirect ---
+    {
+        auto pfn_get_feats2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+            vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2")
+        );
+        VKPOOL_CHECK(pfn_get_feats2 != nullptr);
+        VkPhysicalDeviceVulkan12Features f12{};
+        f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceFeatures2 feats2{};
+        feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        feats2.pNext = &f12;
+        pfn_get_feats2(phys, &feats2);
+
+        auto pfn_get_req2 = reinterpret_cast<PFN_vkGetBufferMemoryRequirements2>(
+            vkGetDeviceProcAddr(device, "vkGetBufferMemoryRequirements2")
+        );
+        auto pfn_bind2 = reinterpret_cast<PFN_vkBindBufferMemory2>(
+            vkGetDeviceProcAddr(device, "vkBindBufferMemory2")
+        );
+        auto pfn_copy2 = reinterpret_cast<PFN_vkCmdCopyBuffer2>(
+            vkGetDeviceProcAddr(device, "vkCmdCopyBuffer2")
+        );
+        VKPOOL_CHECK(pfn_get_req2 != nullptr && pfn_bind2 != nullptr && pfn_copy2 != nullptr);
+
+        // Allocate an extra buffer (should land on GPU 1 or reuse VRAM) using BindBufferMemory2 + GetBufferMemoryRequirements2
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = 4096;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkBuffer m1_buf = VK_NULL_HANDLE;
+        VKPOOL_CHECK(vkCreateBuffer(device, &bci, nullptr, &m1_buf) == VK_SUCCESS);
+
+        VkBufferMemoryRequirementsInfo2 req_info2{};
+        req_info2.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
+        req_info2.buffer = m1_buf;
+        VkMemoryRequirements2 req2{};
+        req2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+        pfn_get_req2(device, &req_info2, &req2);
+        VKPOOL_CHECK(req2.memoryRequirements.size >= 4096);
+
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req2.memoryRequirements.size;
+        mai.memoryTypeIndex = find_mem_type(mem_props, req2.memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VkDeviceMemory m1_mem = VK_NULL_HANDLE;
+        VKPOOL_CHECK(vkAllocateMemory(device, &mai, nullptr, &m1_mem) == VK_SUCCESS);
+
+        VkBindBufferMemoryInfo bind_info{};
+        bind_info.sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
+        bind_info.buffer = m1_buf;
+        bind_info.memory = m1_mem;
+        bind_info.memoryOffset = 0;
+        VKPOOL_CHECK(pfn_bind2(device, 1, &bind_info) == VK_SUCCESS);
+
+        // Test CmdFillBuffer + CmdUpdateBuffer + CmdCopyBuffer2 on m1_buf + w2 (GPU 1)
+        const VkDispatchIndirectCommand indirect_cmd{ groups, 1, 1 };
+        VKPOOL_CHECK(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+        VKPOOL_CHECK(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+
+        // Fill y_out (GPU 1) with 0x3f800000 (1.0f), then overwrite first 16 bytes with 2.0f via CmdUpdateBuffer
+        vkCmdFillBuffer(cmd, y_out.buf, 0, ACT_BYTES, 0x3f800000u);
+        const float patch_vals[4] = { 2.0f, 2.0f, 2.0f, 2.0f };
+        vkCmdUpdateBuffer(cmd, y_out.buf, 0, sizeof(patch_vals), patch_vals);
+
+        VkBufferCopy2 copy2_reg{};
+        copy2_reg.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
+        copy2_reg.srcOffset = 0;
+        copy2_reg.dstOffset = 0;
+        copy2_reg.size = ACT_BYTES;
+        VkCopyBufferInfo2 copy2_info{};
+        copy2_info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2;
+        copy2_info.srcBuffer = y_out.buf;
+        copy2_info.dstBuffer = staging.buf;
+        copy2_info.regionCount = 1;
+        copy2_info.pRegions = &copy2_reg;
+        pfn_copy2(cmd, &copy2_info);
+        VKPOOL_CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+        VKPOOL_CHECK(vkResetFences(device, 1, &fence) == VK_SUCCESS);
+        VKPOOL_CHECK(vkQueueSubmit(queue, 1, &si, fence) == VK_SUCCESS);
+        VKPOOL_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+
+        VKPOOL_CHECK(vkMapMemory(device, staging.mem, 0, ACT_BYTES, 0, &mapped) == VK_SUCCESS);
+        std::memcpy(host_y.data(), mapped, ACT_BYTES);
+        vkUnmapMemory(device, staging.mem);
+        for (uint32_t i = 0; i < 4; ++i) VKPOOL_CHECK(std::fabs(host_y[i] - 2.0f) < 1e-4f);
+        for (uint32_t i = 4; i < ACT_N; ++i) VKPOOL_CHECK(std::fabs(host_y[i] - 1.0f) < 1e-4f);
+
+        // Test CmdDispatchIndirect: populate m1_buf with {groups, 1, 1} and dispatch Layer 2 (GPU 1) indirectly
+        VKPOOL_CHECK(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+        VKPOOL_CHECK(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+        vkCmdUpdateBuffer(cmd, m1_buf, 0, sizeof(indirect_cmd), &indirect_cmd);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[1], 0, nullptr);
+        vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p2), &p2);
+        vkCmdDispatchIndirect(cmd, m1_buf, 0);
+        VkBufferCopy dl2{ 0, 0, ACT_BYTES };
+        vkCmdCopyBuffer(cmd, y_out.buf, staging.buf, 1, &dl2);
+        VKPOOL_CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+        VKPOOL_CHECK(vkResetFences(device, 1, &fence) == VK_SUCCESS);
+        VKPOOL_CHECK(vkQueueSubmit(queue, 1, &si, fence) == VK_SUCCESS);
+        VKPOOL_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+
+        VKPOOL_CHECK(vkMapMemory(device, staging.mem, 0, ACT_BYTES, 0, &mapped) == VK_SUCCESS);
+        std::memcpy(host_y.data(), mapped, ACT_BYTES);
+        vkUnmapMemory(device, staging.mem);
+        for (uint32_t i = 0; i < ACT_N; ++i) {
+            const float expected = (host_x[i] * 2.0f + 1.0f) * 3.0f + 0.5f;
+            VKPOOL_CHECK(std::fabs(host_y[i] - expected) < 1e-4f);
+        }
+
+        vkDestroyBuffer(device, m1_buf, nullptr);
+        vkFreeMemory(device, m1_mem, nullptr);
+    }
+
     vkDestroyFence(device, fence, nullptr);
     vkDestroyCommandPool(device, cmd_pool, nullptr);
     vkDestroyDescriptorPool(device, dpool, nullptr);

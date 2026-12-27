@@ -76,6 +76,8 @@ struct InstanceDispatch {
     PFN_vkEnumeratePhysicalDevices EnumeratePhysicalDevices = nullptr;
     PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties = nullptr;
     PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2 = nullptr;
+    PFN_vkGetPhysicalDeviceFeatures GetPhysicalDeviceFeatures = nullptr;
+    PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2 = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties2 GetPhysicalDeviceMemoryProperties2 = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties = nullptr;
@@ -102,6 +104,7 @@ struct DeviceDispatch {
     PFN_vkGetDeviceProcAddr GetDeviceProcAddr = nullptr;
     PFN_vkDestroyDevice DestroyDevice = nullptr;
     PFN_vkGetDeviceQueue GetDeviceQueue = nullptr;
+    PFN_vkGetDeviceQueue2 GetDeviceQueue2 = nullptr;
     PFN_vkAllocateMemory AllocateMemory = nullptr;
     PFN_vkFreeMemory FreeMemory = nullptr;
     PFN_vkMapMemory MapMemory = nullptr;
@@ -109,7 +112,9 @@ struct DeviceDispatch {
     PFN_vkCreateBuffer CreateBuffer = nullptr;
     PFN_vkDestroyBuffer DestroyBuffer = nullptr;
     PFN_vkBindBufferMemory BindBufferMemory = nullptr;
+    PFN_vkBindBufferMemory2 BindBufferMemory2 = nullptr;
     PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements = nullptr;
+    PFN_vkGetBufferMemoryRequirements2 GetBufferMemoryRequirements2 = nullptr;
 
     PFN_vkCreateShaderModule CreateShaderModule = nullptr;
     PFN_vkDestroyShaderModule DestroyShaderModule = nullptr;
@@ -136,7 +141,13 @@ struct DeviceDispatch {
     PFN_vkCmdBindDescriptorSets CmdBindDescriptorSets = nullptr;
     PFN_vkCmdPushConstants CmdPushConstants = nullptr;
     PFN_vkCmdDispatch CmdDispatch = nullptr;
+    PFN_vkCmdDispatchIndirect CmdDispatchIndirect = nullptr;
     PFN_vkCmdCopyBuffer CmdCopyBuffer = nullptr;
+    PFN_vkCmdCopyBuffer2 CmdCopyBuffer2 = nullptr;
+    PFN_vkCmdFillBuffer CmdFillBuffer = nullptr;
+    PFN_vkCmdUpdateBuffer CmdUpdateBuffer = nullptr;
+    PFN_vkCmdPipelineBarrier CmdPipelineBarrier = nullptr;
+    PFN_vkCmdPipelineBarrier2 CmdPipelineBarrier2 = nullptr;
     PFN_vkQueueSubmit QueueSubmit = nullptr;
     PFN_vkQueueWaitIdle QueueWaitIdle = nullptr;
     PFN_vkCreateFence CreateFence = nullptr;
@@ -215,12 +226,19 @@ struct DescriptorSetRecord {
 };
 
 struct RecordedOp {
-    enum class Kind { CopyBuffer, Dispatch } kind = Kind::CopyBuffer;
+    enum class Kind { CopyBuffer, Dispatch, FillBuffer, UpdateBuffer, DispatchIndirect, PipelineBarrier } kind = Kind::CopyBuffer;
 
     VkBuffer src_buffer = VK_NULL_HANDLE;
     VkBuffer dst_buffer = VK_NULL_HANDLE;
     std::vector<VkBufferCopy> regions;
 
+    // FillBuffer / UpdateBuffer
+    VkDeviceSize fill_offset = 0;
+    VkDeviceSize fill_size = 0;
+    uint32_t fill_data = 0;
+    std::vector<uint8_t> update_bytes;
+
+    // Dispatch / DispatchIndirect
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> bound_sets;
@@ -228,6 +246,8 @@ struct RecordedOp {
     uint32_t group_x = 1;
     uint32_t group_y = 1;
     uint32_t group_z = 1;
+    VkBuffer indirect_buffer = VK_NULL_HANDLE;
+    VkDeviceSize indirect_offset = 0;
 };
 
 struct CommandBufferState {
@@ -1318,6 +1338,285 @@ VkResult execute_secondary_dispatch_batch(
     return res;
 }
 
+template <typename RecordFn>
+VkResult secondary_submit_one_shot(
+    DeviceState* dstate,
+    uint32_t exec_dev,
+    RecordFn&& record_fn
+) {
+    if (!ensure_secondary_mgr(dstate)) return VK_ERROR_INITIALIZATION_FAILED;
+    auto& dev = dstate->secondary_mgr->device(exec_dev);
+    auto& slot = *dstate->secondary_exec_slots.at(exec_dev);
+    std::lock_guard<std::mutex> slock(slot.mu);
+
+    if (slot.cmd == VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> qlock(*dev.compute_mutex);
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = dev.compute_cmd_pool;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        VkResult r = vkAllocateCommandBuffers(dev.device, &cbai, &slot.cmd);
+        if (r != VK_SUCCESS) return r;
+    }
+    if (slot.fence == VK_NULL_HANDLE) {
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        VkResult r = vkCreateFence(dev.device, &fci, nullptr, &slot.fence);
+        if (r != VK_SUCCESS) return r;
+    } else {
+        vkResetFences(dev.device, 1, &slot.fence);
+    }
+
+    std::lock_guard<std::mutex> qlock(*dev.compute_mutex);
+    vkResetCommandBuffer(slot.cmd, 0);
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VkResult r = vkBeginCommandBuffer(slot.cmd, &bi);
+    if (r != VK_SUCCESS) return r;
+
+    record_fn(slot.cmd);
+
+    r = vkEndCommandBuffer(slot.cmd);
+    if (r != VK_SUCCESS) return r;
+
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &slot.cmd;
+    r = vkQueueSubmit(dev.compute_queue, 1, &si, slot.fence);
+    if (r == VK_SUCCESS) {
+        r = vkWaitForFences(dev.device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
+    }
+    return r;
+}
+
+VkResult replay_fill_op(DeviceState* dstate, VkQueue primary_queue, const RecordedOp& op) {
+    uint32_t target_dev = 0;
+    {
+        std::shared_lock<std::shared_mutex> lock(dstate->mu);
+        auto it = dstate->buffers.find(reinterpret_cast<uint64_t>(op.dst_buffer));
+        if (it == dstate->buffers.end()) return VK_ERROR_UNKNOWN;
+        target_dev = it->second.owner_device;
+    }
+    VkBuffer real_buf = VK_NULL_HANDLE;
+    VkResult res = materialize_buffer_on_device(dstate, primary_queue, op.dst_buffer, target_dev, &real_buf);
+    if (res != VK_SUCCESS) return res;
+
+    if (target_dev == 0) {
+        res = primary_submit_one_shot(dstate, primary_queue, [&](VkCommandBuffer cmd) {
+            dstate->next.CmdFillBuffer(cmd, real_buf, op.fill_offset, op.fill_size, op.fill_data);
+        });
+    } else {
+        res = secondary_submit_one_shot(dstate, target_dev, [&](VkCommandBuffer cmd) {
+            vkCmdFillBuffer(cmd, real_buf, op.fill_offset, op.fill_size, op.fill_data);
+        });
+    }
+    if (res == VK_SUCCESS) {
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
+        auto it = dstate->buffers.find(reinterpret_cast<uint64_t>(op.dst_buffer));
+        if (it != dstate->buffers.end()) it->second.latest_valid_device = target_dev;
+    }
+    return res;
+}
+
+VkResult replay_update_op(DeviceState* dstate, VkQueue primary_queue, const RecordedOp& op) {
+    uint32_t target_dev = 0;
+    {
+        std::shared_lock<std::shared_mutex> lock(dstate->mu);
+        auto it = dstate->buffers.find(reinterpret_cast<uint64_t>(op.dst_buffer));
+        if (it == dstate->buffers.end()) return VK_ERROR_UNKNOWN;
+        target_dev = it->second.owner_device;
+    }
+    VkBuffer real_buf = VK_NULL_HANDLE;
+    VkResult res = materialize_buffer_on_device(dstate, primary_queue, op.dst_buffer, target_dev, &real_buf);
+    if (res != VK_SUCCESS) return res;
+
+    if (target_dev == 0) {
+        res = primary_submit_one_shot(dstate, primary_queue, [&](VkCommandBuffer cmd) {
+            dstate->next.CmdUpdateBuffer(
+                cmd, real_buf, op.fill_offset,
+                static_cast<VkDeviceSize>(op.update_bytes.size()), op.update_bytes.data()
+            );
+        });
+    } else {
+        res = secondary_submit_one_shot(dstate, target_dev, [&](VkCommandBuffer cmd) {
+            vkCmdUpdateBuffer(
+                cmd, real_buf, op.fill_offset,
+                static_cast<VkDeviceSize>(op.update_bytes.size()), op.update_bytes.data()
+            );
+        });
+    }
+    if (res == VK_SUCCESS) {
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
+        auto it = dstate->buffers.find(reinterpret_cast<uint64_t>(op.dst_buffer));
+        if (it != dstate->buffers.end()) it->second.latest_valid_device = target_dev;
+    }
+    return res;
+}
+
+VkResult execute_secondary_dispatch_indirect(
+    DeviceState* dstate,
+    VkQueue primary_queue,
+    uint32_t exec_dev,
+    const PreparedDispatch& pd
+) {
+    if (!ensure_secondary_mgr(dstate)) return VK_ERROR_INITIALIZATION_FAILED;
+    auto& dev = dstate->secondary_mgr->device(exec_dev);
+
+    VkBuffer real_indirect = VK_NULL_HANDLE;
+    VkResult r = materialize_buffer_on_device(
+        dstate, primary_queue, pd.op->indirect_buffer, exec_dev, &real_indirect
+    );
+    if (r != VK_SUCCESS) return r;
+
+    std::vector<VkBuffer> bufs(pd.bound_ops.size(), VK_NULL_HANDLE);
+    std::vector<VkDescriptorSetLayoutBinding> bindings;
+    bindings.reserve(pd.bound_ops.size());
+    for (size_t i = 0; i < pd.bound_ops.size(); ++i) {
+        const auto& bo = pd.bound_ops[i];
+        r = materialize_buffer_on_device(dstate, primary_queue, bo.orig_buf, exec_dev, &bufs[i]);
+        if (r != VK_SUCCESS) return r;
+
+        VkDescriptorSetLayoutBinding b{};
+        b.binding = bo.binding;
+        b.descriptorType = bo.type;
+        b.descriptorCount = 1;
+        b.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        bindings.push_back(b);
+    }
+
+    MirroredPipeline mp{};
+    r = get_or_create_mirrored_pipeline(dstate, pd.op->pipeline, exec_dev, bindings, &mp);
+    if (r != VK_SUCCESS) return r;
+
+    auto& slot = *dstate->secondary_exec_slots.at(exec_dev);
+    std::lock_guard<std::mutex> slock(slot.mu);
+
+    if (slot.cmd == VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> qlock(*dev.compute_mutex);
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = dev.compute_cmd_pool;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        r = vkAllocateCommandBuffers(dev.device, &cbai, &slot.cmd);
+        if (r != VK_SUCCESS) return r;
+    }
+    if (slot.fence == VK_NULL_HANDLE) {
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        r = vkCreateFence(dev.device, &fci, nullptr, &slot.fence);
+        if (r != VK_SUCCESS) return r;
+    } else {
+        vkResetFences(dev.device, 1, &slot.fence);
+    }
+
+    VkDescriptorSet dset = VK_NULL_HANDLE;
+    if (!mp.uses_push_descriptor) {
+        const uint32_t needed_descs = std::max<uint32_t>(1u, static_cast<uint32_t>(pd.bound_ops.size()));
+        if (slot.dpool == VK_NULL_HANDLE || slot.dpool_max_sets < 1 || slot.dpool_max_descs < needed_descs) {
+            if (slot.dpool != VK_NULL_HANDLE) {
+                vkDestroyDescriptorPool(dev.device, slot.dpool, nullptr);
+                slot.dpool = VK_NULL_HANDLE;
+            }
+            const uint32_t alloc_sets = 64u;
+            const uint32_t alloc_descs = std::max<uint32_t>(needed_descs, 256u);
+            VkDescriptorPoolSize dps{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, alloc_descs };
+            VkDescriptorPoolCreateInfo dpci{};
+            dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            dpci.maxSets = alloc_sets;
+            dpci.poolSizeCount = 1;
+            dpci.pPoolSizes = &dps;
+            r = vkCreateDescriptorPool(dev.device, &dpci, nullptr, &slot.dpool);
+            if (r != VK_SUCCESS) return r;
+            slot.dpool_max_sets = alloc_sets;
+            slot.dpool_max_descs = alloc_descs;
+        } else {
+            r = vkResetDescriptorPool(dev.device, slot.dpool, 0);
+            if (r != VK_SUCCESS) return r;
+        }
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = slot.dpool;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &mp.dsl;
+        r = vkAllocateDescriptorSets(dev.device, &dsai, &dset);
+        if (r != VK_SUCCESS) return r;
+    }
+
+    std::vector<VkDescriptorBufferInfo> dbis(pd.bound_ops.size());
+    std::vector<VkWriteDescriptorSet> writes(pd.bound_ops.size());
+    for (size_t i = 0; i < pd.bound_ops.size(); ++i) {
+        dbis[i].buffer = bufs[i];
+        dbis[i].offset = pd.bound_ops[i].offset;
+        dbis[i].range = pd.bound_ops[i].effective_size;
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = mp.uses_push_descriptor ? VK_NULL_HANDLE : dset;
+        writes[i].dstBinding = pd.bound_ops[i].binding;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = pd.bound_ops[i].type;
+        writes[i].pBufferInfo = &dbis[i];
+    }
+    if (!mp.uses_push_descriptor && !writes.empty()) {
+        vkUpdateDescriptorSets(dev.device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    }
+
+    {
+        std::lock_guard<std::mutex> qlock(*dev.compute_mutex);
+        vkResetCommandBuffer(slot.cmd, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        r = vkBeginCommandBuffer(slot.cmd, &bi);
+        if (r != VK_SUCCESS) return r;
+
+        vkCmdBindPipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mp.pipe);
+        if (mp.uses_push_descriptor) {
+            if (!writes.empty()) {
+                dev.pfn_cmd_push_descriptor_set(
+                    slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mp.pl,
+                    0, static_cast<uint32_t>(writes.size()), writes.data()
+                );
+            }
+        } else {
+            vkCmdBindDescriptorSets(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mp.pl, 0, 1, &dset, 0, nullptr);
+        }
+        if (!pd.op->push_constants.empty()) {
+            vkCmdPushConstants(
+                slot.cmd, mp.pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                0, static_cast<uint32_t>(pd.op->push_constants.size()),
+                pd.op->push_constants.data()
+            );
+        }
+        vkCmdDispatchIndirect(slot.cmd, real_indirect, pd.op->indirect_offset);
+        vkEndCommandBuffer(slot.cmd);
+
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &slot.cmd;
+        r = vkQueueSubmit(dev.compute_queue, 1, &si, slot.fence);
+        if (r == VK_SUCCESS) {
+            r = vkWaitForFences(dev.device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
+        }
+    }
+
+    if (r == VK_SUCCESS) {
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
+        for (const auto& bo : pd.bound_ops) {
+            if (!bo.is_pinned_weight) {
+                auto it = dstate->buffers.find(reinterpret_cast<uint64_t>(bo.orig_buf));
+                if (it != dstate->buffers.end()) {
+                    it->second.latest_valid_device = exec_dev;
+                }
+            }
+        }
+    }
+    return r;
+}
+
 // ---------------------------------------------------------------------------
 // Intercepted Instance Functions
 // ---------------------------------------------------------------------------
@@ -1361,6 +1660,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateInstance(
         reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(next_gipa(*pInstance, "vkGetPhysicalDeviceProperties"));
     state->next.GetPhysicalDeviceProperties2 =
         reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(next_gipa(*pInstance, "vkGetPhysicalDeviceProperties2"));
+    state->next.GetPhysicalDeviceFeatures =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(next_gipa(*pInstance, "vkGetPhysicalDeviceFeatures"));
+    state->next.GetPhysicalDeviceFeatures2 =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(next_gipa(*pInstance, "vkGetPhysicalDeviceFeatures2"));
     state->next.GetPhysicalDeviceMemoryProperties =
         reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
             next_gipa(*pInstance, "vkGetPhysicalDeviceMemoryProperties")
@@ -1450,6 +1753,149 @@ VKAPI_ATTR void VKAPI_CALL vkpool_GetPhysicalDeviceProperties2(
         inst->next.GetPhysicalDeviceProperties(physicalDevice, &pProperties->properties);
     }
     patch_physical_device_properties(inst, &pProperties->properties);
+
+    // Intersect subgroup properties across all member GPUs when querying Properties2
+    if (inst->members.size() > 1 && inst->next.GetPhysicalDeviceProperties2 && pProperties && pProperties->pNext) {
+        for (size_t i = 1; i < inst->members.size(); ++i) {
+            if (inst->members[i].handle == physicalDevice) continue;
+            auto* cur = reinterpret_cast<VkBaseOutStructure*>(pProperties->pNext);
+            while (cur) {
+                if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES) {
+                    VkPhysicalDeviceSubgroupProperties sub{};
+                    sub.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+                    VkPhysicalDeviceProperties2 mprops{};
+                    mprops.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                    mprops.pNext = &sub;
+                    inst->next.GetPhysicalDeviceProperties2(inst->members[i].handle, &mprops);
+                    auto* dst = reinterpret_cast<VkPhysicalDeviceSubgroupProperties*>(cur);
+                    dst->subgroupSize = std::min(dst->subgroupSize, sub.subgroupSize);
+                    dst->supportedStages &= sub.supportedStages;
+                    dst->supportedOperations &= sub.supportedOperations;
+                    dst->quadOperationsInAllStages &= sub.quadOperationsInAllStages;
+                } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES) {
+                    VkPhysicalDeviceSubgroupSizeControlProperties ssc{};
+                    ssc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+                    VkPhysicalDeviceProperties2 mprops{};
+                    mprops.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                    mprops.pNext = &ssc;
+                    inst->next.GetPhysicalDeviceProperties2(inst->members[i].handle, &mprops);
+                    auto* dst = reinterpret_cast<VkPhysicalDeviceSubgroupSizeControlProperties*>(cur);
+                    dst->minSubgroupSize = std::max(dst->minSubgroupSize, ssc.minSubgroupSize);
+                    dst->maxSubgroupSize = std::min(dst->maxSubgroupSize, ssc.maxSubgroupSize);
+                    dst->maxComputeWorkgroupSubgroups =
+                        std::min(dst->maxComputeWorkgroupSubgroups, ssc.maxComputeWorkgroupSubgroups);
+                    dst->requiredSubgroupSizeStages &= ssc.requiredSubgroupSizeStages;
+                }
+                cur = cur->pNext;
+            }
+        }
+    }
+}
+
+namespace {
+void intersect_vk_bool_block(VkBool32* dst, const VkBool32* src, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        dst[i] = (dst[i] && src[i]) ? VK_TRUE : VK_FALSE;
+    }
+}
+} // namespace
+
+VKAPI_ATTR void VKAPI_CALL vkpool_GetPhysicalDeviceFeatures(
+    VkPhysicalDevice physicalDevice,
+    VkPhysicalDeviceFeatures* pFeatures
+) {
+    InstanceState* inst = get_instance_state(physicalDevice);
+    if (!inst || !pFeatures || !inst->next.GetPhysicalDeviceFeatures) return;
+    ensure_enumerated(inst);
+    inst->next.GetPhysicalDeviceFeatures(physicalDevice, pFeatures);
+    for (size_t i = 1; i < inst->members.size(); ++i) {
+        if (inst->members[i].handle == physicalDevice) continue;
+        VkPhysicalDeviceFeatures mf{};
+        inst->next.GetPhysicalDeviceFeatures(inst->members[i].handle, &mf);
+        intersect_vk_bool_block(
+            reinterpret_cast<VkBool32*>(pFeatures),
+            reinterpret_cast<const VkBool32*>(&mf),
+            sizeof(VkPhysicalDeviceFeatures) / sizeof(VkBool32)
+        );
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkpool_GetPhysicalDeviceFeatures2(
+    VkPhysicalDevice physicalDevice,
+    VkPhysicalDeviceFeatures2* pFeatures
+) {
+    InstanceState* inst = get_instance_state(physicalDevice);
+    if (!inst || !pFeatures) return;
+    ensure_enumerated(inst);
+    if (inst->next.GetPhysicalDeviceFeatures2) {
+        inst->next.GetPhysicalDeviceFeatures2(physicalDevice, pFeatures);
+    } else if (inst->next.GetPhysicalDeviceFeatures) {
+        inst->next.GetPhysicalDeviceFeatures(physicalDevice, &pFeatures->features);
+    }
+
+    for (size_t i = 1; i < inst->members.size(); ++i) {
+        if (inst->members[i].handle == physicalDevice) continue;
+        VkPhysicalDeviceFeatures mf{};
+        if (inst->next.GetPhysicalDeviceFeatures) {
+            inst->next.GetPhysicalDeviceFeatures(inst->members[i].handle, &mf);
+            intersect_vk_bool_block(
+                reinterpret_cast<VkBool32*>(&pFeatures->features),
+                reinterpret_cast<const VkBool32*>(&mf),
+                sizeof(VkPhysicalDeviceFeatures) / sizeof(VkBool32)
+            );
+        }
+        if (!inst->next.GetPhysicalDeviceFeatures2 || !pFeatures->pNext) continue;
+
+        auto* cur = reinterpret_cast<VkBaseOutStructure*>(pFeatures->pNext);
+        while (cur) {
+            auto intersect_struct = [&](auto* dst_typed, VkStructureType st) {
+                using T = std::remove_pointer_t<decltype(dst_typed)>;
+                T tmp{};
+                tmp.sType = st;
+                VkPhysicalDeviceFeatures2 mf2{};
+                mf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                mf2.pNext = &tmp;
+                inst->next.GetPhysicalDeviceFeatures2(inst->members[i].handle, &mf2);
+                const size_t hdr = sizeof(VkBaseOutStructure);
+                const size_t bools = (sizeof(T) - hdr) / sizeof(VkBool32);
+                intersect_vk_bool_block(
+                    reinterpret_cast<VkBool32*>(reinterpret_cast<uint8_t*>(dst_typed) + hdr),
+                    reinterpret_cast<const VkBool32*>(reinterpret_cast<const uint8_t*>(&tmp) + hdr),
+                    bools
+                );
+            };
+
+            switch (cur->sType) {
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES:
+                    intersect_struct(reinterpret_cast<VkPhysicalDeviceVulkan11Features*>(cur), cur->sType);
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
+                    intersect_struct(reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(cur), cur->sType);
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
+                    intersect_struct(reinterpret_cast<VkPhysicalDeviceVulkan13Features*>(cur), cur->sType);
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES:
+                    intersect_struct(reinterpret_cast<VkPhysicalDeviceShaderFloat16Int8Features*>(cur), cur->sType);
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES:
+                    intersect_struct(reinterpret_cast<VkPhysicalDeviceBufferDeviceAddressFeatures*>(cur), cur->sType);
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES:
+                    intersect_struct(reinterpret_cast<VkPhysicalDeviceDescriptorIndexingFeatures*>(cur), cur->sType);
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES:
+                    intersect_struct(reinterpret_cast<VkPhysicalDeviceTimelineSemaphoreFeatures*>(cur), cur->sType);
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES:
+                    intersect_struct(reinterpret_cast<VkPhysicalDeviceSubgroupSizeControlFeatures*>(cur), cur->sType);
+                    break;
+                default:
+                    break;
+            }
+            cur = cur->pNext;
+        }
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL vkpool_GetPhysicalDeviceMemoryProperties(
@@ -1547,6 +1993,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateDevice(
     dstate->next.GetDeviceProcAddr = next_gdpa;
     LOAD_DEV_FN(DestroyDevice, DestroyDevice);
     LOAD_DEV_FN(GetDeviceQueue, GetDeviceQueue);
+    LOAD_DEV_FN(GetDeviceQueue2, GetDeviceQueue2);
     LOAD_DEV_FN(AllocateMemory, AllocateMemory);
     LOAD_DEV_FN(FreeMemory, FreeMemory);
     LOAD_DEV_FN(MapMemory, MapMemory);
@@ -1554,7 +2001,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateDevice(
     LOAD_DEV_FN(CreateBuffer, CreateBuffer);
     LOAD_DEV_FN(DestroyBuffer, DestroyBuffer);
     LOAD_DEV_FN(BindBufferMemory, BindBufferMemory);
+    LOAD_DEV_FN(BindBufferMemory2, BindBufferMemory2);
+    if (!dstate->next.BindBufferMemory2) LOAD_DEV_FN(BindBufferMemory2, BindBufferMemory2KHR);
     LOAD_DEV_FN(GetBufferMemoryRequirements, GetBufferMemoryRequirements);
+    LOAD_DEV_FN(GetBufferMemoryRequirements2, GetBufferMemoryRequirements2);
+    if (!dstate->next.GetBufferMemoryRequirements2) {
+        LOAD_DEV_FN(GetBufferMemoryRequirements2, GetBufferMemoryRequirements2KHR);
+    }
 
     LOAD_DEV_FN(CreateShaderModule, CreateShaderModule);
     LOAD_DEV_FN(DestroyShaderModule, DestroyShaderModule);
@@ -1581,7 +2034,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateDevice(
     LOAD_DEV_FN(CmdBindDescriptorSets, CmdBindDescriptorSets);
     LOAD_DEV_FN(CmdPushConstants, CmdPushConstants);
     LOAD_DEV_FN(CmdDispatch, CmdDispatch);
+    LOAD_DEV_FN(CmdDispatchIndirect, CmdDispatchIndirect);
     LOAD_DEV_FN(CmdCopyBuffer, CmdCopyBuffer);
+    LOAD_DEV_FN(CmdCopyBuffer2, CmdCopyBuffer2);
+    if (!dstate->next.CmdCopyBuffer2) LOAD_DEV_FN(CmdCopyBuffer2, CmdCopyBuffer2KHR);
+    LOAD_DEV_FN(CmdFillBuffer, CmdFillBuffer);
+    LOAD_DEV_FN(CmdUpdateBuffer, CmdUpdateBuffer);
+    LOAD_DEV_FN(CmdPipelineBarrier, CmdPipelineBarrier);
+    LOAD_DEV_FN(CmdPipelineBarrier2, CmdPipelineBarrier2);
+    if (!dstate->next.CmdPipelineBarrier2) LOAD_DEV_FN(CmdPipelineBarrier2, CmdPipelineBarrier2KHR);
     LOAD_DEV_FN(QueueSubmit, QueueSubmit);
     LOAD_DEV_FN(QueueWaitIdle, QueueWaitIdle);
     LOAD_DEV_FN(CreateFence, CreateFence);
@@ -1979,6 +2440,49 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_BindBufferMemory(
         }
     }
     return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkpool_BindBufferMemory2(
+    VkDevice device,
+    uint32_t bindInfoCount,
+    const VkBindBufferMemoryInfo* pBindInfos
+) {
+    if (!pBindInfos) return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0; i < bindInfoCount; ++i) {
+        VkResult r = vkpool_BindBufferMemory(
+            device, pBindInfos[i].buffer, pBindInfos[i].memory, pBindInfos[i].memoryOffset
+        );
+        if (r != VK_SUCCESS) return r;
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkpool_GetBufferMemoryRequirements2(
+    VkDevice device,
+    const VkBufferMemoryRequirementsInfo2* pInfo,
+    VkMemoryRequirements2* pMemoryRequirements
+) {
+    DeviceState* dstate = get_device_state(device);
+    if (!dstate || !pInfo || !pMemoryRequirements) return;
+    if (dstate->next.GetBufferMemoryRequirements2) {
+        dstate->next.GetBufferMemoryRequirements2(device, pInfo, pMemoryRequirements);
+    } else if (dstate->next.GetBufferMemoryRequirements) {
+        dstate->next.GetBufferMemoryRequirements(device, pInfo->buffer, &pMemoryRequirements->memoryRequirements);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkpool_GetDeviceQueue2(
+    VkDevice device,
+    const VkDeviceQueueInfo2* pQueueInfo,
+    VkQueue* pQueue
+) {
+    DeviceState* dstate = get_device_state(device);
+    if (!dstate || !pQueueInfo || !pQueue) return;
+    if (dstate->next.GetDeviceQueue2) {
+        dstate->next.GetDeviceQueue2(device, pQueueInfo, pQueue);
+    } else if (dstate->next.GetDeviceQueue) {
+        dstate->next.GetDeviceQueue(device, pQueueInfo->queueFamilyIndex, pQueueInfo->queueIndex, pQueue);
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL vkpool_DestroyBuffer(
@@ -2446,6 +2950,231 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdCopyBuffer(
     }
 }
 
+VKAPI_ATTR void VKAPI_CALL vkpool_CmdCopyBuffer2(
+    VkCommandBuffer commandBuffer,
+    const VkCopyBufferInfo2* pCopyBufferInfo
+) {
+    DeviceState* dstate = get_device_state(commandBuffer);
+    if (!dstate || !pCopyBufferInfo) return;
+    bool touches_secondary = false;
+    {
+        std::shared_lock<std::shared_mutex> dlock(dstate->mu);
+        auto sit = dstate->buffers.find(reinterpret_cast<uint64_t>(pCopyBufferInfo->srcBuffer));
+        auto dit = dstate->buffers.find(reinterpret_cast<uint64_t>(pCopyBufferInfo->dstBuffer));
+        const uint32_t sdev = (sit != dstate->buffers.end())
+            ? std::max(sit->second.owner_device, sit->second.latest_valid_device)
+            : 0u;
+        const uint32_t ddev = (dit != dstate->buffers.end())
+            ? std::max(dit->second.owner_device, dit->second.latest_valid_device)
+            : 0u;
+        touches_secondary = (sdev > 0 || ddev > 0);
+    }
+    bool forward = true;
+    {
+        std::lock_guard<std::mutex> clock(dstate->cmd_mu);
+        auto& cb = dstate->cmd_buffers[commandBuffer];
+        if (touches_secondary) cb.has_cross_gpu_ops = true;
+        RecordedOp op{};
+        op.kind = RecordedOp::Kind::CopyBuffer;
+        op.src_buffer = pCopyBufferInfo->srcBuffer;
+        op.dst_buffer = pCopyBufferInfo->dstBuffer;
+        if (pCopyBufferInfo->pRegions && pCopyBufferInfo->regionCount > 0) {
+            op.regions.reserve(pCopyBufferInfo->regionCount);
+            for (uint32_t i = 0; i < pCopyBufferInfo->regionCount; ++i) {
+                VkBufferCopy r{};
+                r.srcOffset = pCopyBufferInfo->pRegions[i].srcOffset;
+                r.dstOffset = pCopyBufferInfo->pRegions[i].dstOffset;
+                r.size = pCopyBufferInfo->pRegions[i].size;
+                op.regions.push_back(r);
+            }
+        }
+        cb.ops.push_back(std::move(op));
+        forward = !cb.has_cross_gpu_ops;
+    }
+    if (forward) {
+        if (dstate->next.CmdCopyBuffer2) {
+            dstate->next.CmdCopyBuffer2(commandBuffer, pCopyBufferInfo);
+        } else if (dstate->next.CmdCopyBuffer && pCopyBufferInfo->regionCount > 0) {
+            std::vector<VkBufferCopy> regs(pCopyBufferInfo->regionCount);
+            for (uint32_t i = 0; i < pCopyBufferInfo->regionCount; ++i) {
+                regs[i].srcOffset = pCopyBufferInfo->pRegions[i].srcOffset;
+                regs[i].dstOffset = pCopyBufferInfo->pRegions[i].dstOffset;
+                regs[i].size = pCopyBufferInfo->pRegions[i].size;
+            }
+            dstate->next.CmdCopyBuffer(
+                commandBuffer, pCopyBufferInfo->srcBuffer, pCopyBufferInfo->dstBuffer,
+                pCopyBufferInfo->regionCount, regs.data()
+            );
+        }
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkpool_CmdFillBuffer(
+    VkCommandBuffer commandBuffer,
+    VkBuffer dstBuffer,
+    VkDeviceSize dstOffset,
+    VkDeviceSize size,
+    uint32_t data
+) {
+    DeviceState* dstate = get_device_state(commandBuffer);
+    if (!dstate) return;
+    bool touches_secondary = false;
+    {
+        std::shared_lock<std::shared_mutex> dlock(dstate->mu);
+        auto dit = dstate->buffers.find(reinterpret_cast<uint64_t>(dstBuffer));
+        if (dit != dstate->buffers.end() &&
+            (dit->second.owner_device > 0 || dit->second.latest_valid_device > 0)) {
+            touches_secondary = true;
+        }
+    }
+    bool forward = true;
+    {
+        std::lock_guard<std::mutex> clock(dstate->cmd_mu);
+        auto& cb = dstate->cmd_buffers[commandBuffer];
+        if (touches_secondary) cb.has_cross_gpu_ops = true;
+        RecordedOp op{};
+        op.kind = RecordedOp::Kind::FillBuffer;
+        op.dst_buffer = dstBuffer;
+        op.fill_offset = dstOffset;
+        op.fill_size = size;
+        op.fill_data = data;
+        cb.ops.push_back(std::move(op));
+        forward = !cb.has_cross_gpu_ops;
+    }
+    if (forward && dstate->next.CmdFillBuffer) {
+        dstate->next.CmdFillBuffer(commandBuffer, dstBuffer, dstOffset, size, data);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkpool_CmdUpdateBuffer(
+    VkCommandBuffer commandBuffer,
+    VkBuffer dstBuffer,
+    VkDeviceSize dstOffset,
+    VkDeviceSize dataSize,
+    const void* pData
+) {
+    DeviceState* dstate = get_device_state(commandBuffer);
+    if (!dstate) return;
+    bool touches_secondary = false;
+    {
+        std::shared_lock<std::shared_mutex> dlock(dstate->mu);
+        auto dit = dstate->buffers.find(reinterpret_cast<uint64_t>(dstBuffer));
+        if (dit != dstate->buffers.end() &&
+            (dit->second.owner_device > 0 || dit->second.latest_valid_device > 0)) {
+            touches_secondary = true;
+        }
+    }
+    bool forward = true;
+    {
+        std::lock_guard<std::mutex> clock(dstate->cmd_mu);
+        auto& cb = dstate->cmd_buffers[commandBuffer];
+        if (touches_secondary) cb.has_cross_gpu_ops = true;
+        RecordedOp op{};
+        op.kind = RecordedOp::Kind::UpdateBuffer;
+        op.dst_buffer = dstBuffer;
+        op.fill_offset = dstOffset;
+        if (pData && dataSize > 0) {
+            const auto* bytes = static_cast<const uint8_t*>(pData);
+            op.update_bytes.assign(bytes, bytes + dataSize);
+        }
+        cb.ops.push_back(std::move(op));
+        forward = !cb.has_cross_gpu_ops;
+    }
+    if (forward && dstate->next.CmdUpdateBuffer) {
+        dstate->next.CmdUpdateBuffer(commandBuffer, dstBuffer, dstOffset, dataSize, pData);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkpool_CmdDispatchIndirect(
+    VkCommandBuffer commandBuffer,
+    VkBuffer buffer,
+    VkDeviceSize offset
+) {
+    DeviceState* dstate = get_device_state(commandBuffer);
+    if (!dstate) return;
+    bool touches_secondary = false;
+    {
+        std::shared_lock<std::shared_mutex> dlock(dstate->mu);
+        auto it = dstate->buffers.find(reinterpret_cast<uint64_t>(buffer));
+        if (it != dstate->buffers.end() &&
+            (it->second.owner_device > 0 || it->second.latest_valid_device > 0)) {
+            touches_secondary = true;
+        }
+    }
+    bool forward = true;
+    {
+        std::lock_guard<std::mutex> clock(dstate->cmd_mu);
+        auto& cb = dstate->cmd_buffers[commandBuffer];
+        if (touches_secondary) cb.has_cross_gpu_ops = true;
+        RecordedOp op{};
+        op.kind = RecordedOp::Kind::DispatchIndirect;
+        op.pipeline = cb.bound_pipeline;
+        op.layout = cb.bound_layout;
+        op.bound_sets = cb.bound_sets;
+        op.push_constants = cb.push_constants;
+        op.indirect_buffer = buffer;
+        op.indirect_offset = offset;
+        cb.ops.push_back(std::move(op));
+        forward = !cb.has_cross_gpu_ops;
+    }
+    if (forward && dstate->next.CmdDispatchIndirect) {
+        dstate->next.CmdDispatchIndirect(commandBuffer, buffer, offset);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkpool_CmdPipelineBarrier(
+    VkCommandBuffer commandBuffer,
+    VkPipelineStageFlags srcStageMask,
+    VkPipelineStageFlags dstStageMask,
+    VkDependencyFlags dependencyFlags,
+    uint32_t memoryBarrierCount,
+    const VkMemoryBarrier* pMemoryBarriers,
+    uint32_t bufferMemoryBarrierCount,
+    const VkBufferMemoryBarrier* pBufferMemoryBarriers,
+    uint32_t imageMemoryBarrierCount,
+    const VkImageMemoryBarrier* pImageMemoryBarriers
+) {
+    DeviceState* dstate = get_device_state(commandBuffer);
+    if (!dstate) return;
+    bool forward = true;
+    {
+        std::lock_guard<std::mutex> clock(dstate->cmd_mu);
+        auto& cb = dstate->cmd_buffers[commandBuffer];
+        RecordedOp op{};
+        op.kind = RecordedOp::Kind::PipelineBarrier;
+        cb.ops.push_back(std::move(op));
+        forward = !cb.has_cross_gpu_ops;
+    }
+    if (forward && dstate->next.CmdPipelineBarrier) {
+        dstate->next.CmdPipelineBarrier(
+            commandBuffer, srcStageMask, dstStageMask, dependencyFlags,
+            memoryBarrierCount, pMemoryBarriers,
+            bufferMemoryBarrierCount, pBufferMemoryBarriers,
+            imageMemoryBarrierCount, pImageMemoryBarriers
+        );
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkpool_CmdPipelineBarrier2(
+    VkCommandBuffer commandBuffer,
+    const VkDependencyInfo* pDependencyInfo
+) {
+    DeviceState* dstate = get_device_state(commandBuffer);
+    if (!dstate) return;
+    bool forward = true;
+    {
+        std::lock_guard<std::mutex> clock(dstate->cmd_mu);
+        auto& cb = dstate->cmd_buffers[commandBuffer];
+        RecordedOp op{};
+        op.kind = RecordedOp::Kind::PipelineBarrier;
+        cb.ops.push_back(std::move(op));
+        forward = !cb.has_cross_gpu_ops;
+    }
+    if (forward && dstate->next.CmdPipelineBarrier2) {
+        dstate->next.CmdPipelineBarrier2(commandBuffer, pDependencyInfo);
+    }
+}
+
 VKAPI_ATTR void VKAPI_CALL vkpool_CmdDispatch(
     VkCommandBuffer commandBuffer,
     uint32_t groupCountX,
@@ -2523,6 +3252,58 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_QueueSubmit(
                     ++idx;
                     continue;
                 }
+                if (ops[idx].kind == RecordedOp::Kind::FillBuffer) {
+                    VkResult res = replay_fill_op(dstate, queue, ops[idx]);
+                    if (res != VK_SUCCESS) return res;
+                    ++idx;
+                    continue;
+                }
+                if (ops[idx].kind == RecordedOp::Kind::UpdateBuffer) {
+                    VkResult res = replay_update_op(dstate, queue, ops[idx]);
+                    if (res != VK_SUCCESS) return res;
+                    ++idx;
+                    continue;
+                }
+                if (ops[idx].kind == RecordedOp::Kind::PipelineBarrier) {
+                    // Synchronous per-batch fence waits already guarantee execution & memory visibility.
+                    ++idx;
+                    continue;
+                }
+                if (ops[idx].kind == RecordedOp::Kind::DispatchIndirect) {
+                    PreparedDispatch pd = plan_recorded_dispatch(dstate, ops[idx]);
+                    if (pd.is_purely_local_gpu0) {
+                        VkBuffer real_indirect = VK_NULL_HANDLE;
+                        VkResult res = materialize_buffer_on_device(
+                            dstate, queue, ops[idx].indirect_buffer, 0, &real_indirect
+                        );
+                        if (res != VK_SUCCESS) return res;
+                        const auto& op = ops[idx];
+                        res = primary_submit_one_shot(dstate, queue, [&](VkCommandBuffer cmd) {
+                            dstate->next.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op.pipeline);
+                            if (!op.bound_sets.empty()) {
+                                dstate->next.CmdBindDescriptorSets(
+                                    cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op.layout,
+                                    0, static_cast<uint32_t>(op.bound_sets.size()), op.bound_sets.data(),
+                                    0, nullptr
+                                );
+                            }
+                            if (!op.push_constants.empty()) {
+                                dstate->next.CmdPushConstants(
+                                    cmd, op.layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                    0, static_cast<uint32_t>(op.push_constants.size()), op.push_constants.data()
+                                );
+                            }
+                            dstate->next.CmdDispatchIndirect(cmd, real_indirect, op.indirect_offset);
+                        });
+                        if (res != VK_SUCCESS) return res;
+                    } else {
+                        const uint32_t exec_dev = (pd.target_dev > 0) ? pd.target_dev : 1u;
+                        VkResult res = execute_secondary_dispatch_indirect(dstate, queue, exec_dev, pd);
+                        if (res != VK_SUCCESS) return res;
+                    }
+                    ++idx;
+                    continue;
+                }
 
                 PreparedDispatch first = plan_recorded_dispatch(dstate, ops[idx]);
                 if (first.is_purely_local_gpu0) {
@@ -2587,12 +3368,19 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkpool_GetDeviceProcAddr(VkDevice devic
 
     INTERCEPT_DEV(GetDeviceProcAddr);
     INTERCEPT_DEV(DestroyDevice);
+    INTERCEPT_DEV(GetDeviceQueue2);
     INTERCEPT_DEV(AllocateMemory);
     INTERCEPT_DEV(FreeMemory);
     INTERCEPT_DEV(MapMemory);
     INTERCEPT_DEV(UnmapMemory);
     INTERCEPT_DEV(CreateBuffer);
     INTERCEPT_DEV(BindBufferMemory);
+    INTERCEPT_DEV(BindBufferMemory2);
+    if (std::strcmp(pName, "vkBindBufferMemory2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(vkpool_BindBufferMemory2);
+    INTERCEPT_DEV(GetBufferMemoryRequirements2);
+    if (std::strcmp(pName, "vkGetBufferMemoryRequirements2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(vkpool_GetBufferMemoryRequirements2);
     INTERCEPT_DEV(DestroyBuffer);
 
     INTERCEPT_DEV(CreateShaderModule);
@@ -2612,6 +3400,16 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkpool_GetDeviceProcAddr(VkDevice devic
     INTERCEPT_DEV(CmdBindDescriptorSets);
     INTERCEPT_DEV(CmdPushConstants);
     INTERCEPT_DEV(CmdCopyBuffer);
+    INTERCEPT_DEV(CmdCopyBuffer2);
+    if (std::strcmp(pName, "vkCmdCopyBuffer2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(vkpool_CmdCopyBuffer2);
+    INTERCEPT_DEV(CmdFillBuffer);
+    INTERCEPT_DEV(CmdUpdateBuffer);
+    INTERCEPT_DEV(CmdDispatchIndirect);
+    INTERCEPT_DEV(CmdPipelineBarrier);
+    INTERCEPT_DEV(CmdPipelineBarrier2);
+    if (std::strcmp(pName, "vkCmdPipelineBarrier2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(vkpool_CmdPipelineBarrier2);
     INTERCEPT_DEV(CmdDispatch);
     INTERCEPT_DEV(QueueSubmit);
 #undef INTERCEPT_DEV
@@ -2631,6 +3429,11 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkpool_GetInstanceProcAddr(VkInstance i
         return reinterpret_cast<PFN_vkVoidFunction>(vkpool_DestroyInstance);
     if (std::strcmp(pName, "vkEnumeratePhysicalDevices") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(vkpool_EnumeratePhysicalDevices);
+    if (std::strcmp(pName, "vkGetPhysicalDeviceFeatures") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(vkpool_GetPhysicalDeviceFeatures);
+    if (std::strcmp(pName, "vkGetPhysicalDeviceFeatures2") == 0 ||
+        std::strcmp(pName, "vkGetPhysicalDeviceFeatures2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(vkpool_GetPhysicalDeviceFeatures2);
     if (std::strcmp(pName, "vkGetPhysicalDeviceProperties") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(vkpool_GetPhysicalDeviceProperties);
     if (std::strcmp(pName, "vkGetPhysicalDeviceProperties2") == 0 ||
