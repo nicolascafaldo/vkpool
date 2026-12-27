@@ -1941,15 +1941,44 @@ static std::vector<std::string> json_extract_string_array(const std::string& jso
     return out;
 }
 
+static bool glob_match(const char* pat, const char* str) {
+    while (*pat) {
+        if (*pat == '*') {
+            while (*pat == '*') ++pat;
+            if (!*pat) return true;
+            while (*str) {
+                if (glob_match(pat, str)) return true;
+                ++str;
+            }
+            return false;
+        }
+        if (!*str || (*pat != '?' && *pat != *str)) return false;
+        ++pat;
+        ++str;
+    }
+    return *str == '\0';
+}
+
 static bool matches_app_list(
     const std::vector<std::string>& list,
     const std::string& comm,
     const std::string& exe_path,
-    const std::string& exe_base
+    const std::string& exe_base,
+    const std::string& cmdline_joined
 ) {
     for (const auto& entry : list) {
         if (entry.empty()) continue;
-        if (entry == comm || entry == exe_base || entry == exe_path) return true;
+        if (entry.find('*') != std::string::npos || entry.find('?') != std::string::npos) {
+            if ((!comm.empty() && glob_match(entry.c_str(), comm.c_str())) ||
+                (!exe_base.empty() && glob_match(entry.c_str(), exe_base.c_str())) ||
+                (!exe_path.empty() && glob_match(entry.c_str(), exe_path.c_str())) ||
+                (!cmdline_joined.empty() && glob_match(entry.c_str(), cmdline_joined.c_str()))) {
+                return true;
+            }
+        } else {
+            if (entry == comm || entry == exe_base || entry == exe_path) return true;
+            if (!cmdline_joined.empty() && cmdline_joined.find(entry) != std::string::npos) return true;
+        }
     }
     return false;
 }
@@ -1966,6 +1995,11 @@ static void append_layer_log(const std::string& log_path, const std::string& msg
             }
         }
     }
+    struct stat st{};
+    if (stat(log_path.c_str(), &st) == 0 && st.st_size > 5 * 1024 * 1024) {
+        std::string rotated = log_path + ".1";
+        std::rename(log_path.c_str(), rotated.c_str());
+    }
     std::ofstream out(log_path, std::ios::app);
     if (!out.is_open()) return;
     std::time_t now = std::time(nullptr);
@@ -1973,7 +2007,9 @@ static void append_layer_log(const std::string& log_path, const std::string& msg
     localtime_r(&now, &tm_now);
     char tbuf[32]{};
     std::strftime(tbuf, sizeof(tbuf), "%Y-%m-%dT%H:%M:%S", &tm_now);
-    out << "[" << tbuf << "] [layer pid=" << static_cast<long>(getpid()) << "] " << msg << "\n";
+    const std::string line =
+        std::string("[") + tbuf + "] [layer pid=" + std::to_string(static_cast<long>(getpid())) + "] " + msg + "\n";
+    out.write(line.data(), static_cast<std::streamsize>(line.size()));
 }
 
 static bool apply_layer_config_and_check_bypass() {
@@ -2001,7 +2037,7 @@ static bool apply_layer_config_and_check_bypass() {
     }
     std::string json((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 
-    // Determine process identity
+    // Determine process identity (comm + exe + full cmdline for scripts/Wine/Electron)
     std::string comm;
     {
         std::ifstream cf("/proc/self/comm");
@@ -2018,6 +2054,17 @@ static bool apply_layer_config_and_check_bypass() {
             exe_base = (sl != std::string::npos) ? exe_path.substr(sl + 1) : exe_path;
         }
     }
+    std::string cmdline_joined;
+    {
+        std::ifstream clf("/proc/self/cmdline", std::ios::binary);
+        if (clf.is_open()) {
+            std::string raw((std::istreambuf_iterator<char>(clf)), std::istreambuf_iterator<char>());
+            for (char& ch : raw) {
+                if (ch == '\0') ch = ' ';
+            }
+            cmdline_joined = std::move(raw);
+        }
+    }
 
     const std::string enabled_s = json_extract_scalar(json, "enabled");
     const std::string mode = json_extract_scalar(json, "mode");
@@ -2029,9 +2076,9 @@ static bool apply_layer_config_and_check_bypass() {
         if (enabled_s == "false" || mode == "disabled") {
             bypass = true;
         } else if (mode == "allowlist") {
-            bypass = !matches_app_list(allowlist, comm, exe_path, exe_base);
+            bypass = !matches_app_list(allowlist, comm, exe_path, exe_base, cmdline_joined);
         } else if (mode == "denylist" || mode.empty()) {
-            if (matches_app_list(denylist, comm, exe_path, exe_base)) bypass = true;
+            if (matches_app_list(denylist, comm, exe_path, exe_base, cmdline_joined)) bypass = true;
         }
     }
 
@@ -2864,6 +2911,16 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
         chosen = 0;
     }
 
+    if (!is_device_local && is_host_visible &&
+        pAllocateInfo->allocationSize >= 64ULL * 1024ULL * 1024ULL &&
+        read_env_u32("VKPOOL_HOST_GUARD", 1) != 0) {
+        uint64_t safe_host_avail = 0;
+        if (query_safe_host_ram_bytes(&safe_host_avail) &&
+            pAllocateInfo->allocationSize > safe_host_avail) {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+    }
+
     if (chosen == 0) {
         VkMemoryAllocateInfo prio_ai = *pAllocateInfo;
         VkMemoryPriorityAllocateInfoEXT prio_ext{};
@@ -2878,6 +2935,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
         }
         VkResult res = dstate->next.AllocateMemory(device, use_ai, pAllocator, pMemory);
         if (res != VK_SUCCESS && is_device_local && has_secondaries && ensure_secondary_mgr(dstate)) {
+            if (dstate->planner) {
+                dstate->planner->release(0, static_cast<size_t>(pAllocateInfo->allocationSize));
+            }
             chosen = 1;
         } else {
             if (res == VK_SUCCESS) {
@@ -2901,20 +2961,36 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
         }
     }
 
-    auto& sec = dstate->secondary_mgr->device(static_cast<uint32_t>(chosen));
-    VkMemoryAllocateInfo sec_ai = *pAllocateInfo;
-    if (sec.device_local_mem_type != UINT32_MAX) {
-        sec_ai.memoryTypeIndex = sec.device_local_mem_type;
-    }
-
     VkDeviceMemory real_mem = VK_NULL_HANDLE;
-    VkResult res = vkAllocateMemory(sec.device, &sec_ai, nullptr, &real_mem);
-    if (res != VK_SUCCESS) {
+    uint32_t actual_sec = static_cast<uint32_t>(chosen);
+    VkMemoryAllocateInfo sec_ai = *pAllocateInfo;
+    VkResult sec_res = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    {
+        std::vector<uint32_t> candidates;
+        candidates.push_back(static_cast<uint32_t>(chosen));
+        for (uint32_t s = 1; s < dstate->member_count; ++s) {
+            if (s != static_cast<uint32_t>(chosen)) candidates.push_back(s);
+        }
+        for (uint32_t cand : candidates) {
+            auto& sec = dstate->secondary_mgr->device(cand);
+            sec_ai = *pAllocateInfo;
+            if (sec.device_local_mem_type != UINT32_MAX) {
+                sec_ai.memoryTypeIndex = sec.device_local_mem_type;
+            }
+            sec_res = vkAllocateMemory(sec.device, &sec_ai, nullptr, &real_mem);
+            if (sec_res == VK_SUCCESS) {
+                actual_sec = cand;
+                break;
+            }
+        }
+    }
+    if (sec_res != VK_SUCCESS) {
         if (dstate->planner) dstate->planner->release(chosen, static_cast<size_t>(pAllocateInfo->allocationSize));
         VkResult hres = try_host_overflow();
         if (hres == VK_SUCCESS) return VK_SUCCESS;
-        return res;
+        return sec_res;
     }
+    chosen = static_cast<int32_t>(actual_sec);
 
     auto rec = std::make_unique<PooledMemoryRecord>();
     rec->owner_device = static_cast<uint32_t>(chosen);
