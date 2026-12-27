@@ -665,6 +665,50 @@ int main() {
         vkFreeMemory(device, imem, nullptr);
     }
 
+    // --- Layer Completeness E2E: Flush/InvalidateMappedMemoryRanges, ResetCommandPool, SpecializationInfo ---
+    {
+        // 1. Flush & Invalidate on pooled memory handle
+        VKPOOL_CHECK(vkMapMemory(device, staging.mem, 0, ACT_BYTES, 0, &mapped) == VK_SUCCESS);
+        VkMappedMemoryRange rng{};
+        rng.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        rng.memory = staging.mem;
+        rng.offset = 0;
+        rng.size = VK_WHOLE_SIZE;
+        VKPOOL_CHECK(vkFlushMappedMemoryRanges(device, 1, &rng) == VK_SUCCESS);
+        VKPOOL_CHECK(vkInvalidateMappedMemoryRanges(device, 1, &rng) == VK_SUCCESS);
+        vkUnmapMemory(device, staging.mem);
+
+        // 2. SpecializationInfo pipeline mirrored onto GPU 1 + ResetCommandPool
+        uint32_t spec_val = 42u;
+        VkSpecializationMapEntry spec_entry{ 0, 0, sizeof(uint32_t) };
+        VkSpecializationInfo spec_info{ 1, &spec_entry, sizeof(spec_val), &spec_val };
+        VkComputePipelineCreateInfo spec_cpci{};
+        spec_cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        spec_cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        spec_cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        spec_cpci.stage.module = sm;
+        spec_cpci.stage.pName = "main";
+        spec_cpci.stage.pSpecializationInfo = &spec_info;
+        spec_cpci.layout = pipe_layout;
+        VkPipeline spec_pipe = VK_NULL_HANDLE;
+        VKPOOL_CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &spec_cpci, nullptr, &spec_pipe) == VK_SUCCESS);
+
+        VKPOOL_CHECK(vkResetCommandPool(device, cmd_pool, 0) == VK_SUCCESS);
+        VKPOOL_CHECK(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, spec_pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[1], 0, nullptr);
+        vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p2), &p2);
+        vkCmdDispatch(cmd, groups, 1, 1);
+        VkBufferCopy dl4{ 0, 0, ACT_BYTES };
+        vkCmdCopyBuffer(cmd, y_out.buf, staging.buf, 1, &dl4);
+        VKPOOL_CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+        VKPOOL_CHECK(vkResetFences(device, 1, &fence) == VK_SUCCESS);
+        VKPOOL_CHECK(vkQueueSubmit(queue, 1, &si, fence) == VK_SUCCESS);
+        VKPOOL_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+        vkDestroyPipeline(device, spec_pipe, nullptr);
+    }
+
     vkDestroyFence(device, fence, nullptr);
     vkDestroyCommandPool(device, cmd_pool, nullptr);
     vkDestroyDescriptorPool(device, dpool, nullptr);
