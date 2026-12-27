@@ -707,6 +707,76 @@ int main() {
         VKPOOL_CHECK(vkQueueSubmit(queue, 1, &si, fence) == VK_SUCCESS);
         VKPOOL_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
         vkDestroyPipeline(device, spec_pipe, nullptr);
+
+        // 3. DescriptorUpdateTemplate + VkEvent + QueueWaitIdle/DeviceWaitIdle + back-to-back async ring dispatches
+        auto pfn_create_tmpl = reinterpret_cast<PFN_vkCreateDescriptorUpdateTemplate>(
+            vkGetDeviceProcAddr(device, "vkCreateDescriptorUpdateTemplate")
+        );
+        auto pfn_destroy_tmpl = reinterpret_cast<PFN_vkDestroyDescriptorUpdateTemplate>(
+            vkGetDeviceProcAddr(device, "vkDestroyDescriptorUpdateTemplate")
+        );
+        auto pfn_update_tmpl = reinterpret_cast<PFN_vkUpdateDescriptorSetWithTemplate>(
+            vkGetDeviceProcAddr(device, "vkUpdateDescriptorSetWithTemplate")
+        );
+        VKPOOL_CHECK(pfn_create_tmpl != nullptr && pfn_destroy_tmpl != nullptr && pfn_update_tmpl != nullptr);
+
+        VkDescriptorUpdateTemplateEntry tmpl_entries[3]{};
+        for (uint32_t b = 0; b < 3; ++b) {
+            tmpl_entries[b].dstBinding = b;
+            tmpl_entries[b].dstArrayElement = 0;
+            tmpl_entries[b].descriptorCount = 1;
+            tmpl_entries[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            tmpl_entries[b].offset = b * sizeof(VkDescriptorBufferInfo);
+            tmpl_entries[b].stride = sizeof(VkDescriptorBufferInfo);
+        }
+        VkDescriptorUpdateTemplateCreateInfo dtci{};
+        dtci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO;
+        dtci.descriptorUpdateEntryCount = 3;
+        dtci.pDescriptorUpdateEntries = tmpl_entries;
+        dtci.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
+        dtci.descriptorSetLayout = dsl;
+        VkDescriptorUpdateTemplate tmpl = VK_NULL_HANDLE;
+        VKPOOL_CHECK(pfn_create_tmpl(device, &dtci, nullptr, &tmpl) == VK_SUCCESS);
+
+        VkDescriptorBufferInfo tmpl_dbis[3] = {
+            { w2.buf, 0, VK_WHOLE_SIZE },
+            { h_mid.buf, 0, VK_WHOLE_SIZE },
+            { y_out.buf, 0, VK_WHOLE_SIZE },
+        };
+        pfn_update_tmpl(device, dsets[1], tmpl, tmpl_dbis);
+
+        VkEventCreateInfo eci{};
+        eci.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+        VkEvent ev = VK_NULL_HANDLE;
+        VKPOOL_CHECK(vkCreateEvent(device, &eci, nullptr, &ev) == VK_SUCCESS);
+
+        // Submit 2 back-to-back GPU-1 dispatches separated by VkEvent & test QueueWaitIdle / DeviceWaitIdle
+        VKPOOL_CHECK(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+        VKPOOL_CHECK(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[1], 0, nullptr);
+        vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p2), &p2);
+        vkCmdDispatch(cmd, groups, 1, 1);
+        vkCmdSetEvent(cmd, ev, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        vkCmdWaitEvents(cmd, 1, &ev, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, nullptr, 0, nullptr, 0, nullptr);
+        vkCmdDispatch(cmd, groups, 1, 1);
+        vkCmdCopyBuffer(cmd, y_out.buf, staging.buf, 1, &dl4);
+        VKPOOL_CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+        VKPOOL_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+        VKPOOL_CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+        VKPOOL_CHECK(vkDeviceWaitIdle(device) == VK_SUCCESS);
+
+        VKPOOL_CHECK(vkMapMemory(device, staging.mem, 0, ACT_BYTES, 0, &mapped) == VK_SUCCESS);
+        std::memcpy(host_y.data(), mapped, ACT_BYTES);
+        vkUnmapMemory(device, staging.mem);
+        for (uint32_t i = 0; i < ACT_N; ++i) {
+            const float expected = (host_x[i] * 2.0f + 1.0f) * 3.0f + 0.5f;
+            VKPOOL_CHECK(std::fabs(host_y[i] - expected) < 1e-4f);
+        }
+
+        vkDestroyEvent(device, ev, nullptr);
+        pfn_destroy_tmpl(device, tmpl, nullptr);
     }
 
     vkDestroyFence(device, fence, nullptr);
