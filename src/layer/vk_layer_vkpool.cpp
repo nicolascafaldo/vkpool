@@ -8,6 +8,8 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -149,11 +151,25 @@ struct DeviceDispatch {
     PFN_vkCmdPipelineBarrier CmdPipelineBarrier = nullptr;
     PFN_vkCmdPipelineBarrier2 CmdPipelineBarrier2 = nullptr;
     PFN_vkQueueSubmit QueueSubmit = nullptr;
+    PFN_vkQueueSubmit2 QueueSubmit2 = nullptr;
     PFN_vkQueueWaitIdle QueueWaitIdle = nullptr;
     PFN_vkCreateFence CreateFence = nullptr;
     PFN_vkDestroyFence DestroyFence = nullptr;
     PFN_vkWaitForFences WaitForFences = nullptr;
     PFN_vkResetFences ResetFences = nullptr;
+    PFN_vkCreateSemaphore CreateSemaphore = nullptr;
+    PFN_vkDestroySemaphore DestroySemaphore = nullptr;
+    PFN_vkWaitSemaphores WaitSemaphores = nullptr;
+    PFN_vkSignalSemaphore SignalSemaphore = nullptr;
+    PFN_vkGetSemaphoreCounterValue GetSemaphoreCounterValue = nullptr;
+    PFN_vkGetBufferDeviceAddress GetBufferDeviceAddress = nullptr;
+};
+
+struct SemaphoreRecord {
+    bool is_timeline = false;
+    uint64_t host_value = 0;
+    std::mutex mu;
+    std::condition_variable cv;
 };
 
 struct PooledMemoryRecord {
@@ -180,6 +196,7 @@ struct PooledBufferRecord {
     VkDeviceSize bound_offset = 0;
     bool bound = false;
     bool is_host_visible = false;
+    bool uses_bda = false;
     /** Opt 1: Persistent shadow buffers cached per peer GPU index (1..N-1). */
     std::unordered_map<uint32_t, ShadowCopy> shadows;
 };
@@ -303,6 +320,7 @@ struct DeviceState {
     std::unordered_map<uint64_t, PipelineLayoutRecord> pipe_layouts;
     std::unordered_map<uint64_t, ComputePipelineRecord> pipelines;
     std::unordered_map<uint64_t, DescriptorSetRecord> desc_sets;
+    std::unordered_map<uint64_t, std::unique_ptr<SemaphoreRecord>> semaphores;
     std::unordered_map<VkCommandBuffer, CommandBufferState> cmd_buffers;
 
     /** Opt 2: Cache of mirrored pipelines keyed by (pipeline_handle ^ (exec_dev << 56)). */
@@ -1073,6 +1091,7 @@ VkResult replay_copy_op(DeviceState* dstate, VkQueue primary_queue, const Record
 struct PreparedDispatch {
     uint32_t target_dev = 0;
     bool is_purely_local_gpu0 = false;
+    bool force_gpu0 = false;
     const RecordedOp* op = nullptr;
     struct BoundOp {
         uint32_t binding = 0;
@@ -1089,6 +1108,8 @@ PreparedDispatch plan_recorded_dispatch(DeviceState* dstate, const RecordedOp& o
     PreparedDispatch pd{};
     pd.op = &op;
     std::vector<vkpool::DispatchOperand> router_ops;
+    bool any_bda = false;
+    bool all_gpu0_valid = true;
 
     {
         std::shared_lock<std::shared_mutex> lock(dstate->mu);
@@ -1099,6 +1120,8 @@ PreparedDispatch plan_recorded_dispatch(DeviceState* dstate, const RecordedOp& o
                 auto bit = dstate->buffers.find(reinterpret_cast<uint64_t>(binfo.buffer));
                 if (bit == dstate->buffers.end()) continue;
                 const auto& brec = bit->second;
+                if (brec.uses_bda) any_bda = true;
+                if (brec.owner_device > 0 || brec.latest_valid_device > 0) all_gpu0_valid = false;
                 const VkDeviceSize eff = (binfo.range == VK_WHOLE_SIZE)
                     ? (brec.create_info.size - binfo.offset)
                     : binfo.range;
@@ -1123,6 +1146,13 @@ PreparedDispatch plan_recorded_dispatch(DeviceState* dstate, const RecordedOp& o
                 router_ops.push_back(dop);
             }
         }
+    }
+
+    if (any_bda) {
+        pd.force_gpu0 = true;
+        pd.target_dev = 0;
+        pd.is_purely_local_gpu0 = all_gpu0_valid;
+        return pd;
     }
 
     const auto plan = vkpool::DispatchRouter::plan_dispatch(dstate->member_count, router_ops);
@@ -2044,11 +2074,27 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateDevice(
     LOAD_DEV_FN(CmdPipelineBarrier2, CmdPipelineBarrier2);
     if (!dstate->next.CmdPipelineBarrier2) LOAD_DEV_FN(CmdPipelineBarrier2, CmdPipelineBarrier2KHR);
     LOAD_DEV_FN(QueueSubmit, QueueSubmit);
+    LOAD_DEV_FN(QueueSubmit2, QueueSubmit2);
+    if (!dstate->next.QueueSubmit2) LOAD_DEV_FN(QueueSubmit2, QueueSubmit2KHR);
     LOAD_DEV_FN(QueueWaitIdle, QueueWaitIdle);
     LOAD_DEV_FN(CreateFence, CreateFence);
     LOAD_DEV_FN(DestroyFence, DestroyFence);
     LOAD_DEV_FN(WaitForFences, WaitForFences);
     LOAD_DEV_FN(ResetFences, ResetFences);
+    LOAD_DEV_FN(CreateSemaphore, CreateSemaphore);
+    LOAD_DEV_FN(DestroySemaphore, DestroySemaphore);
+    LOAD_DEV_FN(WaitSemaphores, WaitSemaphores);
+    if (!dstate->next.WaitSemaphores) LOAD_DEV_FN(WaitSemaphores, WaitSemaphoresKHR);
+    LOAD_DEV_FN(SignalSemaphore, SignalSemaphore);
+    if (!dstate->next.SignalSemaphore) LOAD_DEV_FN(SignalSemaphore, SignalSemaphoreKHR);
+    LOAD_DEV_FN(GetSemaphoreCounterValue, GetSemaphoreCounterValue);
+    if (!dstate->next.GetSemaphoreCounterValue) {
+        LOAD_DEV_FN(GetSemaphoreCounterValue, GetSemaphoreCounterValueKHR);
+    }
+    LOAD_DEV_FN(GetBufferDeviceAddress, GetBufferDeviceAddress);
+    if (!dstate->next.GetBufferDeviceAddress) {
+        LOAD_DEV_FN(GetBufferDeviceAddress, GetBufferDeviceAddressKHR);
+    }
 #undef LOAD_DEV_FN
 
     dstate->member_count = static_cast<uint32_t>(std::max<size_t>(1, inst->members.size()));
@@ -2186,8 +2232,23 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
     const bool is_host_visible = (prop_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
     const bool has_secondaries = dstate->member_count > 1;
 
+    bool force_gpu0_bda = false;
+    {
+        const auto* ext = reinterpret_cast<const VkBaseInStructure*>(pAllocateInfo->pNext);
+        while (ext) {
+            if (ext->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) {
+                const auto* flags_info = reinterpret_cast<const VkMemoryAllocateFlagsInfo*>(ext);
+                if (flags_info->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT) {
+                    force_gpu0_bda = true;
+                    break;
+                }
+            }
+            ext = ext->pNext;
+        }
+    }
+
     int32_t chosen = 0;
-    if (is_device_local && dstate->planner && has_secondaries) {
+    if (is_device_local && dstate->planner && has_secondaries && !force_gpu0_bda) {
         chosen = dstate->planner->plan_and_reserve(
             static_cast<size_t>(pAllocateInfo->allocationSize),
             VKPOOL_HINT_AUTO
@@ -2363,6 +2424,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateBuffer(
         brec.owner_device = 0;
         brec.latest_valid_device = 0;
         brec.real_buffer = *pBuffer;
+        brec.uses_bda = (pCreateInfo->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0;
         std::unique_lock<std::shared_mutex> lock(dstate->mu);
         dstate->buffers[reinterpret_cast<uint64_t>(*pBuffer)] = std::move(brec);
     }
@@ -3204,6 +3266,295 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdDispatch(
     }
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateSemaphore(
+    VkDevice device,
+    const VkSemaphoreCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkSemaphore* pSemaphore
+) {
+    DeviceState* dstate = get_device_state(device);
+    if (!dstate || !dstate->next.CreateSemaphore) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult res = dstate->next.CreateSemaphore(device, pCreateInfo, pAllocator, pSemaphore);
+    if (res == VK_SUCCESS && pSemaphore && pCreateInfo) {
+        bool is_timeline = false;
+        uint64_t initial_val = 0;
+        const auto* ext = reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+        while (ext) {
+            if (ext->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) {
+                const auto* stci = reinterpret_cast<const VkSemaphoreTypeCreateInfo*>(ext);
+                if (stci->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE) {
+                    is_timeline = true;
+                    initial_val = stci->initialValue;
+                }
+                break;
+            }
+            ext = ext->pNext;
+        }
+        auto rec = std::make_unique<SemaphoreRecord>();
+        rec->is_timeline = is_timeline;
+        rec->host_value = initial_val;
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
+        dstate->semaphores[reinterpret_cast<uint64_t>(*pSemaphore)] = std::move(rec);
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkpool_DestroySemaphore(
+    VkDevice device,
+    VkSemaphore semaphore,
+    const VkAllocationCallbacks* pAllocator
+) {
+    DeviceState* dstate = get_device_state(device);
+    if (!dstate) return;
+    if (semaphore != VK_NULL_HANDLE) {
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
+        dstate->semaphores.erase(reinterpret_cast<uint64_t>(semaphore));
+    }
+    if (dstate->next.DestroySemaphore) {
+        dstate->next.DestroySemaphore(device, semaphore, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkpool_GetSemaphoreCounterValue(
+    VkDevice device,
+    VkSemaphore semaphore,
+    uint64_t* pValue
+) {
+    DeviceState* dstate = get_device_state(device);
+    if (!dstate || !pValue) return VK_ERROR_INITIALIZATION_FAILED;
+    if (dstate->next.GetSemaphoreCounterValue) {
+        return dstate->next.GetSemaphoreCounterValue(device, semaphore, pValue);
+    }
+    std::shared_lock<std::shared_mutex> lock(dstate->mu);
+    auto it = dstate->semaphores.find(reinterpret_cast<uint64_t>(semaphore));
+    if (it == dstate->semaphores.end()) return VK_ERROR_UNKNOWN;
+    std::lock_guard<std::mutex> slock(it->second->mu);
+    *pValue = it->second->host_value;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkpool_SignalSemaphore(
+    VkDevice device,
+    const VkSemaphoreSignalInfo* pSignalInfo
+) {
+    DeviceState* dstate = get_device_state(device);
+    if (!dstate || !pSignalInfo) return VK_ERROR_INITIALIZATION_FAILED;
+    {
+        std::shared_lock<std::shared_mutex> lock(dstate->mu);
+        auto it = dstate->semaphores.find(reinterpret_cast<uint64_t>(pSignalInfo->semaphore));
+        if (it != dstate->semaphores.end()) {
+            std::lock_guard<std::mutex> slock(it->second->mu);
+            if (pSignalInfo->value > it->second->host_value) {
+                it->second->host_value = pSignalInfo->value;
+            }
+            it->second->cv.notify_all();
+        }
+    }
+    if (dstate->next.SignalSemaphore) {
+        return dstate->next.SignalSemaphore(device, pSignalInfo);
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkpool_WaitSemaphores(
+    VkDevice device,
+    const VkSemaphoreWaitInfo* pWaitInfo,
+    uint64_t timeout
+) {
+    DeviceState* dstate = get_device_state(device);
+    if (!dstate || !pWaitInfo) return VK_ERROR_INITIALIZATION_FAILED;
+    if (dstate->next.WaitSemaphores) {
+        return dstate->next.WaitSemaphores(device, pWaitInfo, timeout);
+    }
+    // Host-side fallback when ICD lacks vkWaitSemaphores
+    const auto deadline = (timeout == UINT64_MAX)
+        ? std::chrono::steady_clock::time_point::max()
+        : std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout);
+    const bool wait_any = (pWaitInfo->flags & VK_SEMAPHORE_WAIT_ANY_BIT) != 0;
+    for (;;) {
+        uint32_t satisfied = 0;
+        {
+            std::shared_lock<std::shared_mutex> lock(dstate->mu);
+            for (uint32_t i = 0; i < pWaitInfo->semaphoreCount; ++i) {
+                auto it = dstate->semaphores.find(reinterpret_cast<uint64_t>(pWaitInfo->pSemaphores[i]));
+                if (it == dstate->semaphores.end()) continue;
+                std::lock_guard<std::mutex> slock(it->second->mu);
+                if (it->second->host_value >= pWaitInfo->pValues[i]) {
+                    ++satisfied;
+                }
+            }
+        }
+        if (wait_any ? (satisfied > 0) : (satisfied == pWaitInfo->semaphoreCount)) {
+            return VK_SUCCESS;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return VK_TIMEOUT;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+}
+
+VKAPI_ATTR VkDeviceAddress VKAPI_CALL vkpool_GetBufferDeviceAddress(
+    VkDevice device,
+    const VkBufferDeviceAddressInfo* pInfo
+) {
+    DeviceState* dstate = get_device_state(device);
+    if (!dstate || !pInfo || !dstate->next.GetBufferDeviceAddress) return 0;
+    {
+        std::unique_lock<std::shared_mutex> lock(dstate->mu);
+        auto it = dstate->buffers.find(reinterpret_cast<uint64_t>(pInfo->buffer));
+        if (it != dstate->buffers.end()) {
+            it->second.uses_bda = true;
+        }
+    }
+    return dstate->next.GetBufferDeviceAddress(device, pInfo);
+}
+
+static VkResult replay_command_buffer_ops(DeviceState* dstate, VkQueue queue, VkCommandBuffer cmd_buf) {
+    std::vector<RecordedOp> ops;
+    {
+        std::lock_guard<std::mutex> lock(dstate->cmd_mu);
+        auto it = dstate->cmd_buffers.find(cmd_buf);
+        if (it != dstate->cmd_buffers.end()) {
+            ops = it->second.ops;
+        }
+    }
+
+    size_t idx = 0;
+    while (idx < ops.size()) {
+        if (ops[idx].kind == RecordedOp::Kind::CopyBuffer) {
+            VkResult res = replay_copy_op(dstate, queue, ops[idx]);
+            if (res != VK_SUCCESS) return res;
+            ++idx;
+            continue;
+        }
+        if (ops[idx].kind == RecordedOp::Kind::FillBuffer) {
+            VkResult res = replay_fill_op(dstate, queue, ops[idx]);
+            if (res != VK_SUCCESS) return res;
+            ++idx;
+            continue;
+        }
+        if (ops[idx].kind == RecordedOp::Kind::UpdateBuffer) {
+            VkResult res = replay_update_op(dstate, queue, ops[idx]);
+            if (res != VK_SUCCESS) return res;
+            ++idx;
+            continue;
+        }
+        if (ops[idx].kind == RecordedOp::Kind::PipelineBarrier) {
+            ++idx;
+            continue;
+        }
+        if (ops[idx].kind == RecordedOp::Kind::DispatchIndirect) {
+            PreparedDispatch pd = plan_recorded_dispatch(dstate, ops[idx]);
+            if (pd.is_purely_local_gpu0 || pd.force_gpu0) {
+                for (const auto& bo : pd.bound_ops) {
+                    VkBuffer real_b = VK_NULL_HANDLE;
+                    VkResult mres = materialize_buffer_on_device(dstate, queue, bo.orig_buf, 0, &real_b);
+                    if (mres != VK_SUCCESS) return mres;
+                }
+                VkBuffer real_indirect = VK_NULL_HANDLE;
+                VkResult res = materialize_buffer_on_device(
+                    dstate, queue, ops[idx].indirect_buffer, 0, &real_indirect
+                );
+                if (res != VK_SUCCESS) return res;
+                const auto& op = ops[idx];
+                res = primary_submit_one_shot(dstate, queue, [&](VkCommandBuffer cmd) {
+                    dstate->next.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op.pipeline);
+                    if (!op.bound_sets.empty()) {
+                        dstate->next.CmdBindDescriptorSets(
+                            cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op.layout,
+                            0, static_cast<uint32_t>(op.bound_sets.size()), op.bound_sets.data(),
+                            0, nullptr
+                        );
+                    }
+                    if (!op.push_constants.empty()) {
+                        dstate->next.CmdPushConstants(
+                            cmd, op.layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                            0, static_cast<uint32_t>(op.push_constants.size()), op.push_constants.data()
+                        );
+                    }
+                    dstate->next.CmdDispatchIndirect(cmd, real_indirect, op.indirect_offset);
+                });
+                if (res != VK_SUCCESS) return res;
+                if (pd.force_gpu0) {
+                    std::unique_lock<std::shared_mutex> lock(dstate->mu);
+                    for (const auto& bo : pd.bound_ops) {
+                        if (!bo.is_pinned_weight) {
+                            auto bit = dstate->buffers.find(reinterpret_cast<uint64_t>(bo.orig_buf));
+                            if (bit != dstate->buffers.end()) bit->second.latest_valid_device = 0;
+                        }
+                    }
+                }
+            } else {
+                const uint32_t exec_dev = (pd.target_dev > 0) ? pd.target_dev : 1u;
+                VkResult res = execute_secondary_dispatch_indirect(dstate, queue, exec_dev, pd);
+                if (res != VK_SUCCESS) return res;
+            }
+            ++idx;
+            continue;
+        }
+
+        PreparedDispatch first = plan_recorded_dispatch(dstate, ops[idx]);
+        if (first.is_purely_local_gpu0 || first.force_gpu0) {
+            if (first.force_gpu0 && !first.is_purely_local_gpu0) {
+                for (const auto& bo : first.bound_ops) {
+                    VkBuffer real_b = VK_NULL_HANDLE;
+                    VkResult mres = materialize_buffer_on_device(dstate, queue, bo.orig_buf, 0, &real_b);
+                    if (mres != VK_SUCCESS) return mres;
+                }
+            }
+            const auto& op = ops[idx];
+            VkResult res = primary_submit_one_shot(dstate, queue, [&](VkCommandBuffer cmd) {
+                dstate->next.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op.pipeline);
+                if (!op.bound_sets.empty()) {
+                    dstate->next.CmdBindDescriptorSets(
+                        cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op.layout,
+                        0, static_cast<uint32_t>(op.bound_sets.size()), op.bound_sets.data(),
+                        0, nullptr
+                    );
+                }
+                if (!op.push_constants.empty()) {
+                    dstate->next.CmdPushConstants(
+                        cmd, op.layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                        0, static_cast<uint32_t>(op.push_constants.size()), op.push_constants.data()
+                    );
+                }
+                dstate->next.CmdDispatch(cmd, op.group_x, op.group_y, op.group_z);
+            });
+            if (res != VK_SUCCESS) return res;
+            if (first.force_gpu0) {
+                std::unique_lock<std::shared_mutex> lock(dstate->mu);
+                for (const auto& bo : first.bound_ops) {
+                    if (!bo.is_pinned_weight) {
+                        auto bit = dstate->buffers.find(reinterpret_cast<uint64_t>(bo.orig_buf));
+                        if (bit != dstate->buffers.end()) bit->second.latest_valid_device = 0;
+                    }
+                }
+            }
+            ++idx;
+            continue;
+        }
+
+        // Batch consecutive dispatches targeting the same secondary GPU `exec_dev`
+        const uint32_t exec_dev = (first.target_dev > 0) ? first.target_dev : 1u;
+        std::vector<PreparedDispatch> batch;
+        batch.push_back(std::move(first));
+        ++idx;
+        while (idx < ops.size() && ops[idx].kind == RecordedOp::Kind::Dispatch) {
+            PreparedDispatch next_pd = plan_recorded_dispatch(dstate, ops[idx]);
+            if (next_pd.is_purely_local_gpu0 || next_pd.force_gpu0) break;
+            const uint32_t next_dev = (next_pd.target_dev > 0) ? next_pd.target_dev : 1u;
+            if (next_dev != exec_dev) break;
+            batch.push_back(std::move(next_pd));
+            ++idx;
+        }
+
+        VkResult res = execute_secondary_dispatch_batch(dstate, queue, exec_dev, batch);
+        if (res != VK_SUCCESS) return res;
+    }
+    return VK_SUCCESS;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL vkpool_QueueSubmit(
     VkQueue queue,
     uint32_t submitCount,
@@ -3232,122 +3583,184 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_QueueSubmit(
         return dstate->next.QueueSubmit(queue, submitCount, pSubmits, fence);
     }
 
-    // Opt 3: Replay ops in exact order, batching consecutive dispatches on the same secondary GPU
+    // Opt 3: Replay ops in exact order, bridging wait/signal semaphores around each submit
     for (uint32_t s = 0; s < submitCount; ++s) {
-        for (uint32_t c = 0; c < pSubmits[s].commandBufferCount; ++c) {
-            std::vector<RecordedOp> ops;
-            {
-                std::lock_guard<std::mutex> lock(dstate->cmd_mu);
-                auto it = dstate->cmd_buffers.find(pSubmits[s].pCommandBuffers[c]);
-                if (it != dstate->cmd_buffers.end()) {
-                    ops = it->second.ops;
+        const auto& sub = pSubmits[s];
+        if (sub.waitSemaphoreCount > 0 && sub.pWaitSemaphores) {
+            const VkTimelineSemaphoreSubmitInfo* ts_info = nullptr;
+            const auto* ext = reinterpret_cast<const VkBaseInStructure*>(sub.pNext);
+            while (ext) {
+                if (ext->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
+                    ts_info = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo*>(ext);
+                    break;
                 }
+                ext = ext->pNext;
             }
+            VkSubmitInfo wait_si{};
+            wait_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            wait_si.pNext = ts_info;
+            wait_si.waitSemaphoreCount = sub.waitSemaphoreCount;
+            wait_si.pWaitSemaphores = sub.pWaitSemaphores;
+            wait_si.pWaitDstStageMask = sub.pWaitDstStageMask;
+            VkResult wr = dstate->next.QueueSubmit(queue, 1, &wait_si, VK_NULL_HANDLE);
+            if (wr != VK_SUCCESS) return wr;
+            if (dstate->next.QueueWaitIdle) dstate->next.QueueWaitIdle(queue);
+        }
 
-            size_t idx = 0;
-            while (idx < ops.size()) {
-                if (ops[idx].kind == RecordedOp::Kind::CopyBuffer) {
-                    VkResult res = replay_copy_op(dstate, queue, ops[idx]);
-                    if (res != VK_SUCCESS) return res;
-                    ++idx;
-                    continue;
+        for (uint32_t c = 0; c < sub.commandBufferCount; ++c) {
+            VkResult res = replay_command_buffer_ops(dstate, queue, sub.pCommandBuffers[c]);
+            if (res != VK_SUCCESS) return res;
+        }
+
+        if (sub.signalSemaphoreCount > 0 && sub.pSignalSemaphores) {
+            const VkTimelineSemaphoreSubmitInfo* ts_info = nullptr;
+            const auto* ext = reinterpret_cast<const VkBaseInStructure*>(sub.pNext);
+            while (ext) {
+                if (ext->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
+                    ts_info = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo*>(ext);
+                    break;
                 }
-                if (ops[idx].kind == RecordedOp::Kind::FillBuffer) {
-                    VkResult res = replay_fill_op(dstate, queue, ops[idx]);
-                    if (res != VK_SUCCESS) return res;
-                    ++idx;
-                    continue;
-                }
-                if (ops[idx].kind == RecordedOp::Kind::UpdateBuffer) {
-                    VkResult res = replay_update_op(dstate, queue, ops[idx]);
-                    if (res != VK_SUCCESS) return res;
-                    ++idx;
-                    continue;
-                }
-                if (ops[idx].kind == RecordedOp::Kind::PipelineBarrier) {
-                    // Synchronous per-batch fence waits already guarantee execution & memory visibility.
-                    ++idx;
-                    continue;
-                }
-                if (ops[idx].kind == RecordedOp::Kind::DispatchIndirect) {
-                    PreparedDispatch pd = plan_recorded_dispatch(dstate, ops[idx]);
-                    if (pd.is_purely_local_gpu0) {
-                        VkBuffer real_indirect = VK_NULL_HANDLE;
-                        VkResult res = materialize_buffer_on_device(
-                            dstate, queue, ops[idx].indirect_buffer, 0, &real_indirect
-                        );
-                        if (res != VK_SUCCESS) return res;
-                        const auto& op = ops[idx];
-                        res = primary_submit_one_shot(dstate, queue, [&](VkCommandBuffer cmd) {
-                            dstate->next.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op.pipeline);
-                            if (!op.bound_sets.empty()) {
-                                dstate->next.CmdBindDescriptorSets(
-                                    cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op.layout,
-                                    0, static_cast<uint32_t>(op.bound_sets.size()), op.bound_sets.data(),
-                                    0, nullptr
-                                );
-                            }
-                            if (!op.push_constants.empty()) {
-                                dstate->next.CmdPushConstants(
-                                    cmd, op.layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                                    0, static_cast<uint32_t>(op.push_constants.size()), op.push_constants.data()
-                                );
-                            }
-                            dstate->next.CmdDispatchIndirect(cmd, real_indirect, op.indirect_offset);
-                        });
-                        if (res != VK_SUCCESS) return res;
-                    } else {
-                        const uint32_t exec_dev = (pd.target_dev > 0) ? pd.target_dev : 1u;
-                        VkResult res = execute_secondary_dispatch_indirect(dstate, queue, exec_dev, pd);
-                        if (res != VK_SUCCESS) return res;
+                ext = ext->pNext;
+            }
+            VkSubmitInfo sig_si{};
+            sig_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            sig_si.pNext = ts_info;
+            sig_si.signalSemaphoreCount = sub.signalSemaphoreCount;
+            sig_si.pSignalSemaphores = sub.pSignalSemaphores;
+            const VkFence use_fence = (s + 1 == submitCount) ? fence : VK_NULL_HANDLE;
+            VkResult sr = dstate->next.QueueSubmit(queue, 1, &sig_si, use_fence);
+            if (sr != VK_SUCCESS) return sr;
+            if (ts_info && ts_info->pSignalSemaphoreValues) {
+                std::shared_lock<std::shared_mutex> lock(dstate->mu);
+                for (uint32_t k = 0; k < sub.signalSemaphoreCount && k < ts_info->signalSemaphoreValueCount; ++k) {
+                    auto it = dstate->semaphores.find(reinterpret_cast<uint64_t>(sub.pSignalSemaphores[k]));
+                    if (it != dstate->semaphores.end() && it->second->is_timeline) {
+                        std::lock_guard<std::mutex> slock(it->second->mu);
+                        if (ts_info->pSignalSemaphoreValues[k] > it->second->host_value) {
+                            it->second->host_value = ts_info->pSignalSemaphoreValues[k];
+                        }
+                        it->second->cv.notify_all();
                     }
-                    ++idx;
-                    continue;
                 }
-
-                PreparedDispatch first = plan_recorded_dispatch(dstate, ops[idx]);
-                if (first.is_purely_local_gpu0) {
-                    // Execute local GPU 0 dispatch directly on primary queue
-                    const auto& op = ops[idx];
-                    VkResult res = primary_submit_one_shot(dstate, queue, [&](VkCommandBuffer cmd) {
-                        dstate->next.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op.pipeline);
-                        if (!op.bound_sets.empty()) {
-                            dstate->next.CmdBindDescriptorSets(
-                                cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op.layout,
-                                0, static_cast<uint32_t>(op.bound_sets.size()), op.bound_sets.data(),
-                                0, nullptr
-                            );
-                        }
-                        if (!op.push_constants.empty()) {
-                            dstate->next.CmdPushConstants(
-                                cmd, op.layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                                0, static_cast<uint32_t>(op.push_constants.size()), op.push_constants.data()
-                            );
-                        }
-                        dstate->next.CmdDispatch(cmd, op.group_x, op.group_y, op.group_z);
-                    });
-                    if (res != VK_SUCCESS) return res;
-                    ++idx;
-                    continue;
-                }
-
-                // Batch consecutive dispatches targeting the same secondary GPU `exec_dev`
-                const uint32_t exec_dev = (first.target_dev > 0) ? first.target_dev : 1u;
-                std::vector<PreparedDispatch> batch;
-                batch.push_back(std::move(first));
-                ++idx;
-                while (idx < ops.size() && ops[idx].kind == RecordedOp::Kind::Dispatch) {
-                    PreparedDispatch next_pd = plan_recorded_dispatch(dstate, ops[idx]);
-                    if (next_pd.is_purely_local_gpu0) break;
-                    const uint32_t next_dev = (next_pd.target_dev > 0) ? next_pd.target_dev : 1u;
-                    if (next_dev != exec_dev) break;
-                    batch.push_back(std::move(next_pd));
-                    ++idx;
-                }
-
-                VkResult res = execute_secondary_dispatch_batch(dstate, queue, exec_dev, batch);
-                if (res != VK_SUCCESS) return res;
             }
+            if (use_fence != VK_NULL_HANDLE) return VK_SUCCESS;
+        }
+    }
+
+    if (fence != VK_NULL_HANDLE) {
+        return dstate->next.QueueSubmit(queue, 0, nullptr, fence);
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkpool_QueueSubmit2(
+    VkQueue queue,
+    uint32_t submitCount,
+    const VkSubmitInfo2* pSubmits,
+    VkFence fence
+) {
+    DeviceState* dstate = get_device_state(queue);
+    if (!dstate) return VK_ERROR_INITIALIZATION_FAILED;
+
+    bool any_cross_gpu = false;
+    {
+        std::lock_guard<std::mutex> lock(dstate->cmd_mu);
+        for (uint32_t s = 0; s < submitCount; ++s) {
+            for (uint32_t c = 0; c < pSubmits[s].commandBufferInfoCount; ++c) {
+                auto it = dstate->cmd_buffers.find(pSubmits[s].pCommandBufferInfos[c].commandBuffer);
+                if (it != dstate->cmd_buffers.end() && it->second.has_cross_gpu_ops) {
+                    any_cross_gpu = true;
+                    break;
+                }
+            }
+            if (any_cross_gpu) break;
+        }
+    }
+
+    if (!any_cross_gpu && dstate->next.QueueSubmit2) {
+        return dstate->next.QueueSubmit2(queue, submitCount, pSubmits, fence);
+    }
+
+    for (uint32_t s = 0; s < submitCount; ++s) {
+        const auto& sub = pSubmits[s];
+
+        // 1. Wait on timeline & binary wait semaphores before cross-GPU replay
+        std::vector<VkSemaphore> tl_wait_sems;
+        std::vector<uint64_t> tl_wait_vals;
+        std::vector<VkSemaphore> bin_wait_sems;
+        std::vector<VkPipelineStageFlags> bin_wait_stages;
+        {
+            std::shared_lock<std::shared_mutex> lock(dstate->mu);
+            for (uint32_t w = 0; w < sub.waitSemaphoreInfoCount; ++w) {
+                const auto& wi = sub.pWaitSemaphoreInfos[w];
+                auto it = dstate->semaphores.find(reinterpret_cast<uint64_t>(wi.semaphore));
+                if (it != dstate->semaphores.end() && it->second->is_timeline) {
+                    tl_wait_sems.push_back(wi.semaphore);
+                    tl_wait_vals.push_back(wi.value);
+                } else {
+                    bin_wait_sems.push_back(wi.semaphore);
+                    bin_wait_stages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                }
+            }
+        }
+        if (!tl_wait_sems.empty()) {
+            VkSemaphoreWaitInfo swi{};
+            swi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+            swi.semaphoreCount = static_cast<uint32_t>(tl_wait_sems.size());
+            swi.pSemaphores = tl_wait_sems.data();
+            swi.pValues = tl_wait_vals.data();
+            VkResult wr = vkpool_WaitSemaphores(dstate->primary_device, &swi, UINT64_MAX);
+            if (wr != VK_SUCCESS) return wr;
+        }
+        if (!bin_wait_sems.empty()) {
+            VkSubmitInfo wait_si{};
+            wait_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            wait_si.waitSemaphoreCount = static_cast<uint32_t>(bin_wait_sems.size());
+            wait_si.pWaitSemaphores = bin_wait_sems.data();
+            wait_si.pWaitDstStageMask = bin_wait_stages.data();
+            VkResult wr = dstate->next.QueueSubmit(queue, 1, &wait_si, VK_NULL_HANDLE);
+            if (wr != VK_SUCCESS) return wr;
+            if (dstate->next.QueueWaitIdle) dstate->next.QueueWaitIdle(queue);
+        }
+
+        // 2. Replay command buffers in this submit
+        for (uint32_t c = 0; c < sub.commandBufferInfoCount; ++c) {
+            VkResult res = replay_command_buffer_ops(
+                dstate, queue, sub.pCommandBufferInfos[c].commandBuffer
+            );
+            if (res != VK_SUCCESS) return res;
+        }
+
+        // 3. Signal timeline & binary signal semaphores
+        std::vector<VkSemaphore> bin_sig_sems;
+        for (uint32_t g = 0; g < sub.signalSemaphoreInfoCount; ++g) {
+            const auto& si_info = sub.pSignalSemaphoreInfos[g];
+            bool is_tl = false;
+            {
+                std::shared_lock<std::shared_mutex> lock(dstate->mu);
+                auto it = dstate->semaphores.find(reinterpret_cast<uint64_t>(si_info.semaphore));
+                is_tl = (it != dstate->semaphores.end() && it->second->is_timeline);
+            }
+            if (is_tl) {
+                VkSemaphoreSignalInfo sig{};
+                sig.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
+                sig.semaphore = si_info.semaphore;
+                sig.value = si_info.value;
+                VkResult sr = vkpool_SignalSemaphore(dstate->primary_device, &sig);
+                if (sr != VK_SUCCESS) return sr;
+            } else {
+                bin_sig_sems.push_back(si_info.semaphore);
+            }
+        }
+        if (!bin_sig_sems.empty()) {
+            VkSubmitInfo sig_si{};
+            sig_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            sig_si.signalSemaphoreCount = static_cast<uint32_t>(bin_sig_sems.size());
+            sig_si.pSignalSemaphores = bin_sig_sems.data();
+            const VkFence use_fence = (s + 1 == submitCount) ? fence : VK_NULL_HANDLE;
+            VkResult sr = dstate->next.QueueSubmit(queue, 1, &sig_si, use_fence);
+            if (sr != VK_SUCCESS) return sr;
+            if (use_fence != VK_NULL_HANDLE) return VK_SUCCESS;
         }
     }
 
@@ -3412,6 +3825,23 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkpool_GetDeviceProcAddr(VkDevice devic
         return reinterpret_cast<PFN_vkVoidFunction>(vkpool_CmdPipelineBarrier2);
     INTERCEPT_DEV(CmdDispatch);
     INTERCEPT_DEV(QueueSubmit);
+    INTERCEPT_DEV(QueueSubmit2);
+    if (std::strcmp(pName, "vkQueueSubmit2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(vkpool_QueueSubmit2);
+    INTERCEPT_DEV(CreateSemaphore);
+    INTERCEPT_DEV(DestroySemaphore);
+    INTERCEPT_DEV(WaitSemaphores);
+    if (std::strcmp(pName, "vkWaitSemaphoresKHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(vkpool_WaitSemaphores);
+    INTERCEPT_DEV(SignalSemaphore);
+    if (std::strcmp(pName, "vkSignalSemaphoreKHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(vkpool_SignalSemaphore);
+    INTERCEPT_DEV(GetSemaphoreCounterValue);
+    if (std::strcmp(pName, "vkGetSemaphoreCounterValueKHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(vkpool_GetSemaphoreCounterValue);
+    INTERCEPT_DEV(GetBufferDeviceAddress);
+    if (std::strcmp(pName, "vkGetBufferDeviceAddressKHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(vkpool_GetBufferDeviceAddress);
 #undef INTERCEPT_DEV
 
     DeviceState* dstate = get_device_state(device);

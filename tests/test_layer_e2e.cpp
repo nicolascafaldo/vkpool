@@ -489,6 +489,78 @@ int main() {
         vkFreeMemory(device, m1_mem, nullptr);
     }
 
+    // --- Milestone 2 E2E: Timeline semaphores + vkQueueSubmit2 across GPU 0 + GPU 1 ---
+    {
+        auto pfn_submit2 = reinterpret_cast<PFN_vkQueueSubmit2>(
+            vkGetDeviceProcAddr(device, "vkQueueSubmit2")
+        );
+        auto pfn_wait_sem = reinterpret_cast<PFN_vkWaitSemaphores>(
+            vkGetDeviceProcAddr(device, "vkWaitSemaphores")
+        );
+        auto pfn_get_sem_val = reinterpret_cast<PFN_vkGetSemaphoreCounterValue>(
+            vkGetDeviceProcAddr(device, "vkGetSemaphoreCounterValue")
+        );
+        VKPOOL_CHECK(pfn_submit2 != nullptr && pfn_wait_sem != nullptr && pfn_get_sem_val != nullptr);
+
+        VkSemaphoreTypeCreateInfo stci{};
+        stci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+        stci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        stci.initialValue = 0;
+
+        VkSemaphoreCreateInfo sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        sci.pNext = &stci;
+
+        VkSemaphore tl_sem = VK_NULL_HANDLE;
+        if (vkCreateSemaphore(device, &sci, nullptr, &tl_sem) == VK_SUCCESS) {
+            VKPOOL_CHECK(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+            VKPOOL_CHECK(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+            vkCmdFillBuffer(cmd, y_out.buf, 0, ACT_BYTES, 0x40400000u); // 3.0f on GPU 1
+            VkBufferCopy dl3{ 0, 0, ACT_BYTES };
+            vkCmdCopyBuffer(cmd, y_out.buf, staging.buf, 1, &dl3);
+            VKPOOL_CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+            VkCommandBufferSubmitInfo cbsi{};
+            cbsi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+            cbsi.commandBuffer = cmd;
+
+            VkSemaphoreSubmitInfo sig_info{};
+            sig_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+            sig_info.semaphore = tl_sem;
+            sig_info.value = 7;
+            sig_info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+            VkSubmitInfo2 si2{};
+            si2.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+            si2.commandBufferInfoCount = 1;
+            si2.pCommandBufferInfos = &cbsi;
+            si2.signalSemaphoreInfoCount = 1;
+            si2.pSignalSemaphoreInfos = &sig_info;
+
+            VKPOOL_CHECK(pfn_submit2(queue, 1, &si2, VK_NULL_HANDLE) == VK_SUCCESS);
+
+            uint64_t target_val = 7;
+            VkSemaphoreWaitInfo swi{};
+            swi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+            swi.semaphoreCount = 1;
+            swi.pSemaphores = &tl_sem;
+            swi.pValues = &target_val;
+            VKPOOL_CHECK(pfn_wait_sem(device, &swi, UINT64_MAX) == VK_SUCCESS);
+
+            uint64_t cur_val = 0;
+            VKPOOL_CHECK(pfn_get_sem_val(device, tl_sem, &cur_val) == VK_SUCCESS);
+            VKPOOL_CHECK(cur_val >= 7);
+
+            VKPOOL_CHECK(vkMapMemory(device, staging.mem, 0, ACT_BYTES, 0, &mapped) == VK_SUCCESS);
+            std::memcpy(host_y.data(), mapped, ACT_BYTES);
+            vkUnmapMemory(device, staging.mem);
+            for (uint32_t i = 0; i < ACT_N; ++i) {
+                VKPOOL_CHECK(std::fabs(host_y[i] - 3.0f) < 1e-4f);
+            }
+            vkDestroySemaphore(device, tl_sem, nullptr);
+        }
+    }
+
     vkDestroyFence(device, fence, nullptr);
     vkDestroyCommandPool(device, cmd_pool, nullptr);
     vkDestroyDescriptorPool(device, dpool, nullptr);
