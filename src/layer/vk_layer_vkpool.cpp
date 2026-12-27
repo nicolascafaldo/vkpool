@@ -199,6 +199,7 @@ struct PooledMemoryRecord {
     uint32_t memory_type_index = 0;
     bool is_device_local = false;
     bool is_host_visible = false;
+    bool is_host_overflow = false;
 };
 
 struct ShadowCopy {
@@ -2753,24 +2754,32 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
             static_cast<size_t>(pAllocateInfo->allocationSize),
             VKPOOL_HINT_AUTO
         );
-        if (chosen < 0) chosen = 0;
-    }
-
-    if (chosen > 0 && !ensure_secondary_mgr(dstate)) {
-        if (dstate->planner) {
-            dstate->planner->release(chosen, static_cast<size_t>(pAllocateInfo->allocationSize));
-        }
-        chosen = 0;
     }
 
     auto try_host_overflow = [&]() -> VkResult {
         if (!is_device_local || read_env_u32("VKPOOL_HOST_OVERFLOW", 1) == 0) {
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
+        // Prefer true system RAM (HOST_VISIBLE | HOST_COHERENT without DEVICE_LOCAL_BIT)
+        // so we never hit the small 256 MiB ReBAR heap when spilling to host RAM.
         uint32_t host_mtype = vkpool::DeviceManager::find_memory_type(
             dstate->primary_mem_props, UINT32_MAX,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
         );
+        if (host_mtype == UINT32_MAX) {
+            host_mtype = vkpool::DeviceManager::find_memory_type(
+                dstate->primary_mem_props, UINT32_MAX,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            );
+        }
+        if (host_mtype == UINT32_MAX) {
+            host_mtype = vkpool::DeviceManager::find_memory_type(
+                dstate->primary_mem_props, UINT32_MAX,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0
+            );
+        }
         if (host_mtype == UINT32_MAX) {
             host_mtype = vkpool::DeviceManager::find_memory_type(
                 dstate->primary_mem_props, UINT32_MAX, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0
@@ -2789,11 +2798,30 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
             rec->memory_type_index = host_mtype;
             rec->is_device_local = false;
             rec->is_host_visible = true;
+            rec->is_host_overflow = true;
             std::unique_lock<std::shared_mutex> lock(dstate->mu);
             dstate->memories[reinterpret_cast<uint64_t>(*pMemory)] = std::move(rec);
         }
         return hres;
     };
+
+    if (chosen == -1) {
+        VkResult hres = try_host_overflow();
+        if (hres == VK_SUCCESS) return VK_SUCCESS;
+        if (dstate->planner) {
+            dstate->planner->release(-1, static_cast<size_t>(pAllocateInfo->allocationSize));
+        }
+        chosen = 0;
+    } else if (chosen < 0) {
+        chosen = 0;
+    }
+
+    if (chosen > 0 && !ensure_secondary_mgr(dstate)) {
+        if (dstate->planner) {
+            dstate->planner->release(chosen, static_cast<size_t>(pAllocateInfo->allocationSize));
+        }
+        chosen = 0;
+    }
 
     if (chosen == 0) {
         VkMemoryAllocateInfo prio_ai = *pAllocateInfo;
@@ -2887,8 +2915,12 @@ VKAPI_ATTR void VKAPI_CALL vkpool_FreeMemory(
     const bool has_secondaries = dstate->member_count > 1;
     if (!rec || rec->owner_device == 0) {
         dstate->next.FreeMemory(device, rec ? rec->real_memory : memory, pAllocator);
-        if (rec && rec->is_device_local && dstate->planner && has_secondaries) {
-            dstate->planner->release(0, static_cast<size_t>(rec->size));
+        if (rec && dstate->planner && has_secondaries) {
+            if (rec->is_host_overflow) {
+                dstate->planner->release(-1, static_cast<size_t>(rec->size));
+            } else if (rec->is_device_local) {
+                dstate->planner->release(0, static_cast<size_t>(rec->size));
+            }
         }
         return;
     }
