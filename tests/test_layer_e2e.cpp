@@ -561,6 +561,110 @@ int main() {
         }
     }
 
+    // --- Milestone 3 E2E: Transparent Host-RAM Overflow + GPU-0 VkImage Interop ---
+    {
+        // 1. Host-RAM overflow: request a 20 MiB DEVICE_LOCAL buffer (larger than 16 MiB per-GPU budget)
+        BufAlloc overflow_buf = make_buf(
+            device, mem_props, 20ULL * 1024ULL * 1024ULL,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+        );
+        VKPOOL_CHECK(overflow_buf.buf != VK_NULL_HANDLE && overflow_buf.mem != VK_NULL_HANDLE);
+        free_buf(device, overflow_buf);
+
+        // 2. GPU-0 VkImage <-> secondary-GPU buffer interop (y_out on GPU 1 holds 3.0f)
+        VkImageCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = VK_FORMAT_R32_SFLOAT;
+        ici.extent = { 16, 1, 1 };
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        VkImage img = VK_NULL_HANDLE;
+        VKPOOL_CHECK(vkCreateImage(device, &ici, nullptr, &img) == VK_SUCCESS);
+        VkMemoryRequirements ireq{};
+        vkGetImageMemoryRequirements(device, img, &ireq);
+        VkMemoryAllocateInfo imai{};
+        imai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        imai.allocationSize = ireq.size;
+        imai.memoryTypeIndex = find_mem_type(mem_props, ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VkDeviceMemory imem = VK_NULL_HANDLE;
+        VKPOOL_CHECK(vkAllocateMemory(device, &imai, nullptr, &imem) == VK_SUCCESS);
+        VKPOOL_CHECK(vkBindImageMemory(device, img, imem, 0) == VK_SUCCESS);
+
+        // Transition image layout and copy y_out (GPU 1) -> img (GPU 0) -> staging (GPU 0)
+        VKPOOL_CHECK(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+        VKPOOL_CHECK(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+        VkImageMemoryBarrier b1{};
+        b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b1.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b1.image = img;
+        b1.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        b1.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &b1
+        );
+        VKPOOL_CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+        VKPOOL_CHECK(vkResetFences(device, 1, &fence) == VK_SUCCESS);
+        VKPOOL_CHECK(vkQueueSubmit(queue, 1, &si, fence) == VK_SUCCESS);
+        VKPOOL_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+
+        VkBufferImageCopy bic{};
+        bic.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        bic.imageExtent = { 16, 1, 1 };
+
+        VKPOOL_CHECK(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+        VKPOOL_CHECK(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+        vkCmdCopyBufferToImage(cmd, y_out.buf, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+        VKPOOL_CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+        VKPOOL_CHECK(vkResetFences(device, 1, &fence) == VK_SUCCESS);
+        VKPOOL_CHECK(vkQueueSubmit(queue, 1, &si, fence) == VK_SUCCESS);
+        VKPOOL_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+
+        VKPOOL_CHECK(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+        VKPOOL_CHECK(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+        VkImageMemoryBarrier b2{};
+        b2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b2.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b2.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b2.image = img;
+        b2.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b2.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(
+            cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &b2
+        );
+        vkCmdFillBuffer(cmd, staging.buf, 0, 16 * sizeof(float), 0u);
+        vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging.buf, 1, &bic);
+        VKPOOL_CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+        VKPOOL_CHECK(vkResetFences(device, 1, &fence) == VK_SUCCESS);
+        VKPOOL_CHECK(vkQueueSubmit(queue, 1, &si, fence) == VK_SUCCESS);
+        VKPOOL_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+
+        VKPOOL_CHECK(vkMapMemory(device, staging.mem, 0, 16 * sizeof(float), 0, &mapped) == VK_SUCCESS);
+        std::memcpy(host_y.data(), mapped, 16 * sizeof(float));
+        vkUnmapMemory(device, staging.mem);
+        for (uint32_t i = 0; i < 16; ++i) {
+            VKPOOL_CHECK(std::fabs(host_y[i] - 3.0f) < 1e-4f);
+        }
+
+        vkDestroyImage(device, img, nullptr);
+        vkFreeMemory(device, imem, nullptr);
+    }
+
     vkDestroyFence(device, fence, nullptr);
     vkDestroyCommandPool(device, cmd_pool, nullptr);
     vkDestroyDescriptorPool(device, dpool, nullptr);
