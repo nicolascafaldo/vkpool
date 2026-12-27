@@ -47,11 +47,16 @@ fi
 if [[ "$SKIP_DNF" -eq 0 ]]; then
     if command -v dnf >/dev/null 2>&1; then
         echo "[1/5] Installing Fedora/RHEL dependencies via dnf..."
-        sudo dnf install -y \
-            gcc-c++ cmake git \
-            vulkan-loader-devel vulkan-headers vulkan-tools \
-            glslang mesa-vulkan-drivers \
-            python3 python3-tkinter
+        DNF_PKGS=(
+            gcc-c++ cmake git
+            vulkan-loader-devel vulkan-headers vulkan-tools
+            glslang python3 python3-tkinter
+        )
+        if ! rpm -q mesa-vulkan-drivers >/dev/null 2>&1 &&
+           ! rpm -q mesa-vulkan-drivers-freeworld >/dev/null 2>&1; then
+            DNF_PKGS+=(mesa-vulkan-drivers)
+        fi
+        sudo dnf install -y "${DNF_PKGS[@]}"
     else
         echo "Warning: dnf not found; skipping package installation (use --skip-dnf to silence)." >&2
     fi
