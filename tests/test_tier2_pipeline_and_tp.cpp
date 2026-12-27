@@ -117,6 +117,25 @@ void test_tensor_parallel_all_reduce() {
         VKPOOL_CHECK(std::fabs(out1[i] - expected) < 1e-3f);
     }
 
+    // Also verify AllReduceOp::Mean and AllReduceOp::Max
+    std::vector<float> m0(N, 2.0f), m1(N, 6.0f);
+    VKPOOL_CHECK(tp.upload_shards(y_sh, { m0.data(), m1.data() }) == VKPOOL_OK);
+    VKPOOL_CHECK(tp.all_reduce_f32(y_sh, N, vkpool::AllReduceOp::Mean) == VKPOOL_OK);
+    VKPOOL_CHECK(tp.download_shard(y_sh, 0, out0.data(), BYTES) == VKPOOL_OK);
+    VKPOOL_CHECK(std::fabs(out0[0] - 4.0f) < 1e-3f);
+
+    VKPOOL_CHECK(tp.upload_shards(y_sh, { m0.data(), m1.data() }) == VKPOOL_OK);
+    VKPOOL_CHECK(tp.all_reduce_f32(y_sh, N, vkpool::AllReduceOp::Max) == VKPOOL_OK);
+    VKPOOL_CHECK(tp.download_shard(y_sh, 0, out0.data(), BYTES) == VKPOOL_OK);
+    VKPOOL_CHECK(std::fabs(out0[0] - 6.0f) < 1e-3f);
+
+    // Verify PipelineScheduler propagates stage failure
+    std::vector<vkpool::PipelineStageSpec> fail_stages = {
+        { 0, [](uint32_t) { return false; } },
+        { 1, [](uint32_t) { return true; } },
+    };
+    VKPOOL_CHECK(!vkpool::PipelineScheduler::run(fail_stages, 2, nullptr));
+
     tp.free_sharded(&y_sh);
     tp.free_sharded(&x_sh);
     tp.free_sharded(&w_sh);

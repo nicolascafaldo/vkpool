@@ -115,11 +115,34 @@ void test_dynamic_host_ram_oom_guard() {
         true,
         0
     );
-    // Fill GPU 0
+    // Exact release must bring used_vram(0) back to 0
+    VKPOOL_CHECK(planner.plan_and_reserve(512 * MiB, VKPOOL_HINT_WEIGHT_PINNED) == 0);
+    planner.release(0, 512 * MiB);
+    VKPOOL_CHECK(planner.used_vram(0) == 0);
+
+    // Fill GPU 0 completely
     VKPOOL_CHECK(planner.plan_and_reserve(1 * GiB, VKPOOL_HINT_WEIGHT_PINNED) == 0);
     // Small overflow fits in safe MemAvailable
     VKPOOL_CHECK(planner.plan_and_reserve(16 * MiB, VKPOOL_HINT_WEIGHT_PINNED) == -1);
     planner.release(-1, 16 * MiB);
+
+    // Requesting (MemAvailable - 1 MiB) must still be rejected (-2) because of the OS reserve
+    FILE* mf = std::fopen("/proc/meminfo", "r");
+    if (mf) {
+        char line[256]{};
+        uint64_t avail_kb = 0;
+        while (std::fgets(line, sizeof(line), mf)) {
+            if (std::sscanf(line, "MemAvailable: %llu kB", reinterpret_cast<unsigned long long*>(&avail_kb)) == 1) {
+                break;
+            }
+        }
+        std::fclose(mf);
+        if (avail_kb > 2048) {
+            const uint64_t near_avail = avail_kb * 1024ULL - 1024ULL * 1024ULL;
+            VKPOOL_CHECK(planner.plan_and_reserve(near_avail, VKPOOL_HINT_WEIGHT_PINNED) == -2);
+        }
+    }
+
     // 1024 TiB allocation exceeds MemAvailable and MUST be cleanly rejected (-2) to prevent OOM
     VKPOOL_CHECK(planner.plan_and_reserve(1024ULL * 1024ULL * GiB, VKPOOL_HINT_WEIGHT_PINNED) == -2);
 

@@ -69,6 +69,8 @@ void test_sparse_virtual_buffer() {
     VKPOOL_CHECK(svb.upload(src.data(), STRADDLE_LEN, STRADDLE_OFF) == VKPOOL_OK);
     VKPOOL_CHECK(svb.download(dst.data(), STRADDLE_LEN, STRADDLE_OFF) == VKPOOL_OK);
     VKPOOL_CHECK(src == dst);
+    VKPOOL_CHECK(svb.upload(src.data(), 64, TOTAL_BYTES) == VKPOOL_ERR_INVALID_ARG);
+    VKPOOL_CHECK(svb.download(dst.data(), 64, TOTAL_BYTES) == VKPOOL_ERR_INVALID_ARG);
 
     svb.free();
     vkpool_destroy(ctx);

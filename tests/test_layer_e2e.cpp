@@ -807,6 +807,8 @@ int main() {
     {
         std::ifstream pf(pid_file);
         VKPOOL_CHECK(pf.is_open());
+        std::string pbody((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+        VKPOOL_CHECK(pbody.find("\"cross_gpu_transfers\":0") == std::string::npos);
     }
 
     vkDestroyDevice(device, nullptr);

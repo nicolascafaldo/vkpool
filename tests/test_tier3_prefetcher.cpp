@@ -94,8 +94,9 @@ int main() {
               << ", async_prefetches=" << stats.async_prefetches
               << ", evictions=" << stats.evictions << "\n";
 
-    // Expert 0 was pinned (cache hit!) and at least 2 evictions occurred under 48 KiB cap
-    VKPOOL_CHECK(stats.cache_hits >= 1);
+    // Expert 0 was pinned (cache hit!) and Expert 1 was async-prefetched (cache hit!),
+    // and at least 2 evictions occurred under 48 KiB cap
+    VKPOOL_CHECK(stats.cache_hits >= 2);
     VKPOOL_CHECK(stats.evictions >= 2);
 
     vkpool_buffer_free(ctx, y_buf);

@@ -5428,6 +5428,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_DeviceWaitIdle(VkDevice device) {
     if (!dstate) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult fres = flush_all_secondary_slots(dstate);
     VkResult nres = dstate->next.DeviceWaitIdle ? dstate->next.DeviceWaitIdle(device) : VK_SUCCESS;
+    write_pid_telemetry(dstate, true);
     return (fres != VK_SUCCESS) ? fres : nres;
 }
 

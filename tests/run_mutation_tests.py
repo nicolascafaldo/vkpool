@@ -29,9 +29,9 @@ MUTANTS = [
     ),
     (
         "src/core/memory_allocator.cpp",
-        "if (chosen < 0 && hint != VKPOOL_HINT_WEIGHT_PINNED) {",
-        "if (chosen < 0 && hint == VKPOOL_HINT_WEIGHT_PINNED) {",
-        "PlacementPlanner: invert weight-pinned overflow check",
+        "    // Pass 2b: even for weights, if all GPUs hit watermark, use remaining hard headroom before spilling to RAM\n    if (chosen < 0) {",
+        "    // Pass 2b: even for weights, if all GPUs hit watermark, use remaining hard headroom before spilling to RAM\n    if (false) {",
+        "PlacementPlanner: skip Pass 2b hard-headroom fallback before host spill",
     ),
     (
         "src/core/memory_allocator.cpp",
@@ -158,6 +158,83 @@ MUTANTS = [
         "                }\n"
         "            }",
         "TensorParallel: Sum all-reduce mutated to Sub",
+    ),
+    # Dynamic Host RAM OOM Guard (memory_allocator.cpp)
+    (
+        "src/core/memory_allocator.cpp",
+        "allowed = (size_bytes <= safe_avail);",
+        "allowed = true;",
+        "PlacementPlanner: bypass /proc/meminfo dynamic safe_avail OOM guard",
+    ),
+    (
+        "src/core/memory_allocator.cpp",
+        "const uint64_t safe_avail = (mem_avail > reserve) ? (mem_avail - reserve) : 0;",
+        "const uint64_t safe_avail = mem_avail;",
+        "PlacementPlanner: drop OS reserve from safe_avail",
+    ),
+    # SparseVirtualBuffer (sparse_buffer.cpp)
+    (
+        "src/core/sparse_buffer.cpp",
+        "if (!ctx_ || !src || dst_offset + size_bytes > total_bytes_) return VKPOOL_ERR_INVALID_ARG;",
+        "if (!ctx_ || !src) return VKPOOL_ERR_INVALID_ARG;",
+        "SparseVirtualBuffer: remove upload bounds check",
+    ),
+    (
+        "src/core/sparse_buffer.cpp",
+        "if (!ctx_ || !dst || src_offset + size_bytes > total_bytes_) return VKPOOL_ERR_INVALID_ARG;",
+        "if (!ctx_ || !dst) return VKPOOL_ERR_INVALID_ARG;",
+        "SparseVirtualBuffer: remove download bounds check",
+    ),
+    (
+        "src/core/sparse_buffer.cpp",
+        "const size_t page_idx = cur_dst / page_bytes_;",
+        "const size_t page_idx = 0;",
+        "SparseVirtualBuffer: always write to page 0",
+    ),
+    # TieredPrefetcher (tiered_prefetcher.cpp)
+    (
+        "src/core/tiered_prefetcher.cpp",
+        "while (vram_used_ + needed_bytes > vram_budget_ && !lru_order_.empty()) {",
+        "while (false && !lru_order_.empty()) {",
+        "TieredPrefetcher: disable LRU eviction when over budget",
+    ),
+    (
+        "src/core/tiered_prefetcher.cpp",
+        "    if (pinned) {\n        // Pinned experts are immediately loaded and locked in VRAM\n        return ensure_loaded_locked(expert_id, lock, false);\n    }",
+        "    if (false) {\n        // Pinned experts are immediately loaded and locked in VRAM\n        return ensure_loaded_locked(expert_id, lock, false);\n    }",
+        "TieredPrefetcher: skip immediate VRAM load for pinned experts",
+    ),
+    # PipelineScheduler (pipeline_scheduler.cpp)
+    (
+        "src/core/pipeline_scheduler.cpp",
+        "if (!ok) {\n                    failed.store(true, std::memory_order_relaxed);\n                }",
+        "if (false) {\n                    failed.store(true, std::memory_order_relaxed);\n                }",
+        "PipelineScheduler: ignore stage failure",
+    ),
+    # Vulkan Layer: BDA, Per-App Profiles, Telemetry (vk_layer_vkpool.cpp)
+    (
+        "src/layer/vk_layer_vkpool.cpp",
+        "    if (is_device_local && dstate->planner && has_secondaries && !force_gpu0_bda) {",
+        "    if (is_device_local && dstate->planner && has_secondaries && force_gpu0_bda) {",
+        "Layer: invert BDA GPU-0 pinning check",
+    ),
+    (
+        "src/layer/vk_layer_vkpool.cpp",
+        "            if (!matches_app_list({pattern}, comm, exe_path, exe_base, cmdline_joined)) continue;",
+        "            continue;",
+        "Layer: skip all per-app profile matches",
+    ),
+    (
+        "src/layer/vk_layer_vkpool.cpp",
+        "    if (!dstate->pid_telemetry_path.empty()) {\n        std::remove(dstate->pid_telemetry_path.c_str());\n    }",
+        "    if (false && !dstate->pid_telemetry_path.empty()) {\n        std::remove(dstate->pid_telemetry_path.c_str());\n    }",
+        "Layer: leak PID telemetry file on DestroyDevice",
+    ),
+    (
+        "src/layer/vk_layer_vkpool.cpp",
+        "        dstate->pid_telemetry_path = pids_dir + \"/pid_\" + std::to_string(static_cast<long long>(getpid())) + \".json\";",
+        "        dstate->pid_telemetry_path.clear();",
+        "Layer: disable PID telemetry file creation",
     ),
 ]
 
