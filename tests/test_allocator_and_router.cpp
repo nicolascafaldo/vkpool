@@ -103,10 +103,34 @@ void test_dispatch_router_pins_weights() {
     std::cout << "[PASS] test_dispatch_router_pins_weights\n";
 }
 
+void test_dynamic_host_ram_oom_guard() {
+    std::vector<vkpool::PlacementPlanner::DeviceBudget> budgets = {
+        { 0, 1 * GiB, 0, 1 * GiB },
+    };
+    // host_overflow_limit_bytes = 0 => dynamic /proc/meminfo MemAvailable minus OS reserve
+    vkpool::PlacementPlanner planner(
+        budgets,
+        VKPOOL_PLACE_SEQUENTIAL_WATERMARK,
+        0.90f,
+        true,
+        0
+    );
+    // Fill GPU 0
+    VKPOOL_CHECK(planner.plan_and_reserve(1 * GiB, VKPOOL_HINT_WEIGHT_PINNED) == 0);
+    // Small overflow fits in safe MemAvailable
+    VKPOOL_CHECK(planner.plan_and_reserve(16 * MiB, VKPOOL_HINT_WEIGHT_PINNED) == -1);
+    planner.release(-1, 16 * MiB);
+    // 1024 TiB allocation exceeds MemAvailable and MUST be cleanly rejected (-2) to prevent OOM
+    VKPOOL_CHECK(planner.plan_and_reserve(1024ULL * 1024ULL * GiB, VKPOOL_HINT_WEIGHT_PINNED) == -2);
+
+    std::cout << "[PASS] test_dynamic_host_ram_oom_guard\n";
+}
+
 } // namespace
 
 int main() {
     test_sequential_watermark_2x16g();
     test_dispatch_router_pins_weights();
+    test_dynamic_host_ram_oom_guard();
     return 0;
 }

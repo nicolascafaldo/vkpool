@@ -1,6 +1,8 @@
 #include "vkpool/memory_allocator.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 
 namespace vkpool {
@@ -92,11 +94,42 @@ int32_t PlacementPlanner::plan_and_reserve(size_t size_bytes, vkpool_buffer_hint
         return chosen;
     }
 
-    // Pass 3: host-RAM overflow tier (256 GiB system RAM safety net)
+    // Pass 3: dynamic host-RAM overflow tier (bounded by Linux MemAvailable minus OS reserve)
     if (enable_host_overflow_) {
-        if ((host_overflow_limit_ == 0 && size_bytes <= std::numeric_limits<uint64_t>::max() - host_overflow_used_) ||
-            (host_overflow_limit_ > 0 && host_overflow_used_ <= host_overflow_limit_ &&
-             size_bytes <= host_overflow_limit_ - host_overflow_used_)) {
+        bool allowed = false;
+        if (host_overflow_limit_ > 0) {
+            allowed = (host_overflow_used_ <= host_overflow_limit_ &&
+                       size_bytes <= host_overflow_limit_ - host_overflow_used_);
+        } else {
+            uint64_t mem_total_kb = 0, mem_avail_kb = 0;
+            FILE* mf = std::fopen("/proc/meminfo", "r");
+            if (mf) {
+                char line[256]{};
+                while (std::fgets(line, sizeof(line), mf)) {
+                    uint64_t val = 0;
+                    if (std::sscanf(line, "MemTotal: %llu kB", reinterpret_cast<unsigned long long*>(&val)) == 1) {
+                        mem_total_kb = val;
+                    } else if (std::sscanf(line, "MemAvailable: %llu kB", reinterpret_cast<unsigned long long*>(&val)) == 1) {
+                        mem_avail_kb = val;
+                    }
+                    if (mem_total_kb && mem_avail_kb) break;
+                }
+                std::fclose(mf);
+            }
+            if (mem_avail_kb > 0) {
+                const uint64_t mem_total = mem_total_kb * 1024ULL;
+                const uint64_t mem_avail = mem_avail_kb * 1024ULL;
+                uint64_t reserve = std::max<uint64_t>(512ULL * 1024ULL * 1024ULL, mem_total / 10);
+                if (const char* env_res = std::getenv("VKPOOL_HOST_RESERVE_MB"); env_res && *env_res) {
+                    reserve = static_cast<uint64_t>(std::strtoull(env_res, nullptr, 10)) * 1024ULL * 1024ULL;
+                }
+                const uint64_t safe_avail = (mem_avail > reserve) ? (mem_avail - reserve) : 0;
+                allowed = (size_bytes <= safe_avail);
+            } else {
+                allowed = (size_bytes <= std::numeric_limits<uint64_t>::max() - host_overflow_used_);
+            }
+        }
+        if (allowed) {
             host_overflow_used_ += size_bytes;
             return -1;
         }

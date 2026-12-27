@@ -525,6 +525,35 @@ void patch_physical_device_properties(const InstanceState* inst, VkPhysicalDevic
     }
 }
 
+bool query_safe_host_ram_bytes(uint64_t* out_safe_avail) {
+    if (!out_safe_avail) return false;
+    uint64_t mem_total_kb = 0;
+    uint64_t mem_avail_kb = 0;
+    FILE* mf = std::fopen("/proc/meminfo", "r");
+    if (!mf) return false;
+    char line[256]{};
+    while (std::fgets(line, sizeof(line), mf)) {
+        unsigned long long val = 0;
+        if (std::sscanf(line, "MemTotal: %llu kB", &val) == 1) {
+            mem_total_kb = static_cast<uint64_t>(val);
+        } else if (std::sscanf(line, "MemAvailable: %llu kB", &val) == 1) {
+            mem_avail_kb = static_cast<uint64_t>(val);
+        }
+        if (mem_total_kb && mem_avail_kb) break;
+    }
+    std::fclose(mf);
+    if (mem_avail_kb == 0) return false;
+
+    const uint64_t mem_total = mem_total_kb * 1024ULL;
+    const uint64_t mem_avail = mem_avail_kb * 1024ULL;
+    uint64_t reserve = std::max<uint64_t>(512ULL * 1024ULL * 1024ULL, mem_total / 10);
+    if (const char* env_res = std::getenv("VKPOOL_HOST_RESERVE_MB"); env_res && *env_res) {
+        reserve = static_cast<uint64_t>(std::strtoull(env_res, nullptr, 10)) * 1024ULL * 1024ULL;
+    }
+    *out_safe_avail = (mem_avail > reserve) ? (mem_avail - reserve) : 0;
+    return true;
+}
+
 void patch_memory_properties(const InstanceState* inst, VkPhysicalDeviceMemoryProperties* mem_props) {
     if (!inst || !mem_props || inst->members.size() <= 1) return;
     const uint64_t combined_vram = sum_member_vram(inst);
@@ -2396,14 +2425,21 @@ VKAPI_ATTR void VKAPI_CALL vkpool_GetPhysicalDeviceMemoryProperties2(
 
     if (inst->members.size() > 1 && pMemoryProperties) {
         const uint64_t combined_vram = sum_member_vram(inst);
+        uint64_t safe_host_avail = 0;
+        const bool have_host_budget = query_safe_host_ram_bytes(&safe_host_avail);
         auto* next_struct = reinterpret_cast<VkBaseOutStructure*>(pMemoryProperties->pNext);
         while (next_struct) {
             if (next_struct->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
                 auto* budget = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(next_struct);
+                bool patched_vram = false;
                 for (uint32_t i = 0; i < pMemoryProperties->memoryProperties.memoryHeapCount; ++i) {
                     if (pMemoryProperties->memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
-                        budget->heapBudget[i] = combined_vram;
-                        break;
+                        if (!patched_vram) {
+                            budget->heapBudget[i] = combined_vram;
+                            patched_vram = true;
+                        }
+                    } else if (have_host_budget) {
+                        budget->heapBudget[i] = std::min<uint64_t>(budget->heapBudget[i], safe_host_avail);
                     }
                 }
             }
@@ -2758,6 +2794,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
 
     auto try_host_overflow = [&]() -> VkResult {
         if (!is_device_local || read_env_u32("VKPOOL_HOST_OVERFLOW", 1) == 0) {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        uint64_t safe_host_avail = 0;
+        if (query_safe_host_ram_bytes(&safe_host_avail) &&
+            pAllocateInfo->allocationSize > safe_host_avail) {
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
         // Prefer true system RAM (HOST_VISIBLE | HOST_COHERENT without DEVICE_LOCAL_BIT)
