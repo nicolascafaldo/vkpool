@@ -106,7 +106,7 @@ if(VKPOOL_BUILD_LAYER)
     )
 
     # Generate Khronos Vulkan implicit/explicit layer manifest alongside the .so
-    set(VKPOOL_LAYER_LIB_PATH "./libVkLayer_vkpool.so")
+    set(VKPOOL_LAYER_LIB_PATH "${CMAKE_CURRENT_BINARY_DIR}/libVkLayer_vkpool.so")
     configure_file(
         ${CMAKE_CURRENT_SOURCE_DIR}/src/layer/VkLayer_vkpool.json.in
         ${CMAKE_CURRENT_BINARY_DIR}/VkLayer_vkpool.json
