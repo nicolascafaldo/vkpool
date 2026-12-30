@@ -1955,20 +1955,70 @@ VkResult execute_secondary_dispatch_indirect(
 // Intercepted Instance Functions
 // ---------------------------------------------------------------------------
 
-static std::string json_extract_scalar(const std::string& json, const std::string& key) {
-    const std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return "";
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return "";
-    ++pos;
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r')) {
-        ++pos;
+static size_t json_find_top_level_value_pos(const std::string& json, const std::string& key) {
+    int brace_depth = 0;
+    int bracket_depth = 0;
+    size_t i = 0;
+    const size_t n = json.size();
+    while (i < n) {
+        const char c = json[i];
+        if (c == '"') {
+            ++i;
+            std::string decoded;
+            while (i < n) {
+                if (json[i] == '\\' && i + 1 < n) {
+                    decoded.push_back(json[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if (json[i] == '"') {
+                    ++i;
+                    break;
+                }
+                decoded.push_back(json[i]);
+                ++i;
+            }
+            if (brace_depth == 1 && bracket_depth == 0) {
+                size_t k = i;
+                while (k < n && (json[k] == ' ' || json[k] == '\t' || json[k] == '\n' || json[k] == '\r')) {
+                    ++k;
+                }
+                if (k < n && json[k] == ':' && decoded == key) {
+                    ++k;
+                    while (k < n && (json[k] == ' ' || json[k] == '\t' || json[k] == '\n' || json[k] == '\r')) {
+                        ++k;
+                    }
+                    return k;
+                }
+            }
+            continue;
+        }
+        if (c == '{') ++brace_depth;
+        else if (c == '}') --brace_depth;
+        else if (c == '[') ++bracket_depth;
+        else if (c == ']') --bracket_depth;
+        ++i;
     }
-    if (pos >= json.size()) return "";
+    return std::string::npos;
+}
+
+static std::string json_extract_scalar(const std::string& json, const std::string& key) {
+    size_t pos = json_find_top_level_value_pos(json, key);
+    if (pos == std::string::npos || pos >= json.size()) return "";
     if (json[pos] == '"') {
-        size_t end = json.find('"', pos + 1);
-        return (end != std::string::npos) ? json.substr(pos + 1, end - pos - 1) : "";
+        std::string out;
+        size_t i = pos + 1;
+        while (i < json.size()) {
+            if (json[i] == '\\' && i + 1 < json.size()) {
+                out.push_back(json[i + 1]);
+                i += 2;
+                continue;
+            }
+            if (json[i] == '"') break;
+            out.push_back(json[i]);
+            ++i;
+        }
+        return out;
     }
     size_t end = pos;
     while (end < json.size() && json[end] != ',' && json[end] != '}' && json[end] != '\n' && json[end] != '\r') {
@@ -2088,21 +2138,31 @@ static void write_pid_telemetry(DeviceState* dstate, bool force) {
 
 static std::vector<std::string> json_extract_string_array(const std::string& json, const std::string& key) {
     std::vector<std::string> out;
-    const std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return out;
-    size_t lb = json.find('[', pos + pat.size());
-    if (lb == std::string::npos) return out;
-    size_t rb = json.find(']', lb + 1);
-    if (rb == std::string::npos) return out;
-    size_t i = lb + 1;
-    while (i < rb) {
-        size_t q1 = json.find('"', i);
-        if (q1 == std::string::npos || q1 >= rb) break;
-        size_t q2 = json.find('"', q1 + 1);
-        if (q2 == std::string::npos || q2 >= rb) break;
-        if (q2 > q1 + 1) out.push_back(json.substr(q1 + 1, q2 - q1 - 1));
-        i = q2 + 1;
+    size_t pos = json_find_top_level_value_pos(json, key);
+    if (pos == std::string::npos || pos >= json.size() || json[pos] != '[') return out;
+    size_t i = pos + 1;
+    while (i < json.size()) {
+        if (json[i] == ']') break;
+        if (json[i] == '"') {
+            ++i;
+            std::string item;
+            while (i < json.size()) {
+                if (json[i] == '\\' && i + 1 < json.size()) {
+                    item.push_back(json[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if (json[i] == '"') {
+                    ++i;
+                    break;
+                }
+                item.push_back(json[i]);
+                ++i;
+            }
+            if (!item.empty()) out.push_back(std::move(item));
+            continue;
+        }
+        ++i;
     }
     return out;
 }

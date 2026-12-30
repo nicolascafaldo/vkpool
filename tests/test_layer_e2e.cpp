@@ -908,6 +908,44 @@ int main() {
         unsetenv("VKPOOL_CONFIG");
     }
 
+    // Regression: "mode": "denylist" before "allowlist": ["test_layer_e2e"] must ATTACH (not misparse allowlist as denylist!)
+    {
+        const std::string tmp_cfg = "/tmp/vkpool_e2e_denylist_mode_" + std::to_string(static_cast<long long>(getpid())) + ".json";
+        {
+            std::ofstream cf(tmp_cfg);
+            VKPOOL_CHECK(cf.is_open());
+            cf << "{\n"
+               << "  \"enabled\": true,\n"
+               << "  \"mode\": \"denylist\",\n"
+               << "  \"allowlist\": [\"test_layer_e2e\", \"llama-server\"],\n"
+               << "  \"denylist\": [\"firefox\", \"steam\"]\n"
+               << "}\n";
+        }
+        setenv("VKPOOL_CONFIG", tmp_cfg.c_str(), 1);
+
+        VkApplicationInfo d_ai{};
+        d_ai.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        d_ai.pApplicationName = "test_layer_e2e_denylist_mode";
+        d_ai.apiVersion = VK_API_VERSION_1_2;
+        VkInstanceCreateInfo d_ici{};
+        d_ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        d_ici.pApplicationInfo = &d_ai;
+        VkInstance d_inst = VK_NULL_HANDLE;
+        VKPOOL_CHECK(vkCreateInstance(&d_ici, nullptr, &d_inst) == VK_SUCCESS);
+
+        uint32_t d_cnt = 0;
+        VKPOOL_CHECK(vkEnumeratePhysicalDevices(d_inst, &d_cnt, nullptr) == VK_SUCCESS && d_cnt == 1);
+        VkPhysicalDevice d_phys = VK_NULL_HANDLE;
+        VKPOOL_CHECK(vkEnumeratePhysicalDevices(d_inst, &d_cnt, &d_phys) == VK_SUCCESS && d_cnt == 1);
+        VkPhysicalDeviceProperties d_props{};
+        vkGetPhysicalDeviceProperties(d_phys, &d_props);
+        VKPOOL_CHECK(std::string(d_props.deviceName).find("vkpool Unified GPU") != std::string::npos);
+
+        vkDestroyInstance(d_inst, nullptr);
+        std::remove(tmp_cfg.c_str());
+        unsetenv("VKPOOL_CONFIG");
+    }
+
     std::cout << "[PASS] test_layer_e2e (unmodified Vulkan 2-layer SPIR-V compute across GPU 0 + GPU 1!)\n";
     return 0;
 }

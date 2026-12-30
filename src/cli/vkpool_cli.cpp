@@ -241,19 +241,62 @@ static std::string resolve_log_path() {
 }
 
 static std::string read_json_scalar(const std::string& json, const std::string& key) {
-    const std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return "";
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return "";
-    ++pos;
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r')) {
-        ++pos;
+    int brace_depth = 0;
+    int bracket_depth = 0;
+    size_t i = 0;
+    const size_t n = json.size();
+    size_t pos = std::string::npos;
+    while (i < n) {
+        const char c = json[i];
+        if (c == '"') {
+            ++i;
+            std::string decoded;
+            while (i < n) {
+                if (json[i] == '\\' && i + 1 < n) {
+                    decoded.push_back(json[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if (json[i] == '"') {
+                    ++i;
+                    break;
+                }
+                decoded.push_back(json[i]);
+                ++i;
+            }
+            if (brace_depth == 1 && bracket_depth == 0) {
+                size_t k = i;
+                while (k < n && (json[k] == ' ' || json[k] == '\t' || json[k] == '\n' || json[k] == '\r')) ++k;
+                if (k < n && json[k] == ':' && decoded == key) {
+                    ++k;
+                    while (k < n && (json[k] == ' ' || json[k] == '\t' || json[k] == '\n' || json[k] == '\r')) ++k;
+                    pos = k;
+                    break;
+                }
+            }
+            continue;
+        }
+        if (c == '{') ++brace_depth;
+        else if (c == '}') --brace_depth;
+        else if (c == '[') ++bracket_depth;
+        else if (c == ']') --bracket_depth;
+        ++i;
     }
-    if (pos >= json.size()) return "";
+    if (pos == std::string::npos || pos >= json.size()) return "";
     if (json[pos] == '"') {
-        size_t end = json.find('"', pos + 1);
-        return (end != std::string::npos) ? json.substr(pos + 1, end - pos - 1) : "";
+        std::string out;
+        size_t j = pos + 1;
+        while (j < json.size()) {
+            if (json[j] == '\\' && j + 1 < json.size()) {
+                out.push_back(json[j + 1]);
+                j += 2;
+                continue;
+            }
+            if (json[j] == '"') break;
+            out.push_back(json[j]);
+            ++j;
+        }
+        return out;
     }
     size_t end = pos;
     while (end < json.size() && json[end] != ',' && json[end] != '}' && json[end] != '\n' && json[end] != '\r') {
