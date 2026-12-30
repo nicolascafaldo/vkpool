@@ -20,7 +20,7 @@ constexpr uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
 constexpr uint64_t MiB = 1024ULL * 1024ULL;
 
 void test_sequential_watermark_2x16g() {
-    // Simulate two 16 GiB AMD gfx803 cards pooled into 32 GiB with 90% watermark (14.4 GiB/card)
+    // Simulate two 16 GiB cards pooled into 32 GiB with 90% watermark (14.4 GiB/card)
     std::vector<vkpool::PlacementPlanner::DeviceBudget> budgets = {
         { 0, 16 * GiB, 0, 4 * GiB },
         { 1, 16 * GiB, 0, 4 * GiB },
@@ -58,7 +58,7 @@ void test_sequential_watermark_2x16g() {
     VKPOOL_CHECK(planner.plan_and_reserve(2 * GiB, VKPOOL_HINT_KV_CACHE) == 1);
     VKPOOL_CHECK(planner.total_used_vram() == 32 * GiB);
 
-    // Next allocation spills cleanly into the 256 GiB host-RAM overflow tier (-1)
+    // Next allocation spills cleanly into the host-RAM overflow tier (-1)
     VKPOOL_CHECK(planner.plan_and_reserve(1 * GiB, VKPOOL_HINT_WEIGHT_PINNED) == -1);
     VKPOOL_CHECK(planner.host_overflow_used() == 1 * GiB);
 

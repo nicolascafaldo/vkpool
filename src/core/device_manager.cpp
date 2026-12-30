@@ -140,7 +140,7 @@ VkResult DeviceManager::initialize(
         return res;
     }
 
-    // Prefer discrete GPUs (e.g., 2x AMD 16 GiB cards); fall back to all devices
+    // Prefer discrete GPUs (e.g., multiple discrete GPUs); fall back to all devices
     // when no discrete GPUs exist (e.g., integrated GPU or Lavapipe in CI).
     const bool include_non_discrete = (std::getenv("VKPOOL_INCLUDE_ALL_DEVICES") != nullptr);
     std::vector<VkPhysicalDevice> selected;

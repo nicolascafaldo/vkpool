@@ -1,63 +1,89 @@
-# vkpool — Application-Agnostic Linux Vulkan Multi-GPU Unified VRAM Pool
+# vkpool — Multi-GPU Unified VRAM Pooling for Linux Vulkan
 
-`vkpool` is a standalone C++20 / C-ABI library and transparent Khronos Vulkan Layer (`VK_LAYER_VKPOOL_unified_vram`) that pools multiple discrete Linux Vulkan GPUs (for example, **2× 16 GiB AMD `gfx803` / RADV cards**) into a single unified virtual VRAM space (**32 GiB**) — with **zero dependency on Llamero** or any specific inference framework.
+`vkpool` pools several discrete Vulkan GPUs on Linux into **one virtual GPU with the combined VRAM**. It ships as a Vulkan implicit layer (`VK_LAYER_VKPOOL_unified_vram`) plus a standalone C++20 / C-ABI library. Unmodified Vulkan compute apps (LLM inference, etc.) see a single large device, with no app-specific code and no changes to the app.
 
-## Why This Design Preserves AI Inference Performance
+Primarily tested on Mesa/RADV; it should work with any Vulkan driver that exposes the needed extensions. A host-RAM overflow tier is available when VRAM runs out.
 
-Naive multi-GPU wrappers bounce weight matrices across PCIe on every dispatch and collapse to PCIe bandwidth. `vkpool` avoids that with three architectural invariants:
+> **Status:** experimental. Test with your own workloads before relying on it.
 
-1. **Locality-Preserving Sequential Watermark Placement (`PlacementPlanner`)**
-   - Fills GPU 0 up to a configurable watermark (default `0.90`, e.g. 14.4 GiB of 16 GiB), then spills subsequent allocations to GPU 1.
-   - Because transformer models allocate layer weights sequentially, Layers `0..N/2` stay contiguous on GPU 0 and Layers `N/2+1..N` stay contiguous on GPU 1.
-   - Activations cross PCIe **once per forward pass** at the GPU 0 → GPU 1 boundary instead of bouncing on every layer.
-   - If even combined VRAM (32 GiB) is exhausted, an optional 3rd tier spills cleanly into pinned host RAM (taking advantage of 256 GiB system RAM).
+## How It Preserves Performance
 
-2. **Weight-Pinned Compute Dispatch Routing (`DispatchRouter`)**
-   - Large weight buffers are pinned to their home GPU and **never migrated across PCIe**.
-   - Every SPIR-V compute dispatch runs on whichever GPU owns the highest weighted byte residency (pinned weights carry a 10× gravity multiplier).
-   - Only small mismatched activation / KV buffers (KiB–MiB) are staged across GPUs.
+Naive multi-GPU wrappers move data across PCIe on every dispatch. `vkpool` avoids that:
 
-3. **Pipelined Pinned Host-RAM Staging Ring + `dma-buf` P2P (`TransferEngine`)**
-   - Pre-allocates persistently mapped, host-coherent staging rings on dedicated `VK_QUEUE_TRANSFER_BIT` DMA queues (zero hot-path allocations).
-   - Overlaps `GPU 0 → pinned RAM` chunk `k+1` with `pinned RAM → GPU 1` chunk `k`.
-   - Probes `VK_KHR_external_memory_fd` + `VK_EXT_external_memory_dma_buf` for direct P2P where kernel/RADV supports it, and applies safe `maxMemoryAllocationSize` caps for AMD `gfx803` (Polaris).
+1. **Sequential watermark placement** — fills GPU 0 up to a configurable watermark (default `0.90`), then spills to the next GPU. Sequentially allocated model layers stay contiguous, so activations cross PCIe about once per forward pass.
+2. **Weight-pinned dispatch routing** — large buffers stay on their home GPU. Compute runs where the most weight bytes live; only small activation/KV buffers are staged across GPUs.
+3. **Pipelined staging + dma-buf P2P** — overlapped pinned-RAM staging rings on dedicated transfer queues, with direct dma-buf peer-to-peer where the kernel/driver supports it.
+4. **Safety guards** — per-GPU watermark headroom, thermal-aware routing, a host-RAM guard (never allocates past available RAM), and cross-process VRAM accounting.
+
+> Allocations that use `bufferDeviceAddress` are kept on the primary GPU, because device addresses are only valid on the owning device. If it does not fit, the layer returns a standard Vulkan out-of-memory error or uses the host-overflow tier. It does not hang or overcommit.
 
 ## Components
 
 | Artifact | Purpose |
 | --- | --- |
-| `libvkpool_core.so` + `include/vkpool/vkpool.h` | Standalone C99/C++20 multi-GPU pool engine (usable from C/C++, Rust, Node, GGML, PyTorch, etc.) |
-| `libVkLayer_vkpool.so` + `VkLayer_vkpool.json` | Transparent Khronos Vulkan Layer exposing N× GPUs as 1 unified `VkPhysicalDevice` with summed VRAM & `VK_EXT_memory_budget` |
-| `vkpool-cli` | Standalone CLI: `info`, `bench`, and `run -- <any-vulkan-app>` |
+| `libvkpool_core.so` + `include/vkpool/vkpool.h` | Multi-GPU pool engine usable from C/C++ and other languages via the C ABI |
+| `libVkLayer_vkpool.so` + manifest | Vulkan implicit layer presenting N GPUs as 1 `VkPhysicalDevice` with summed VRAM and `VK_EXT_memory_budget` |
+| `vkpool-cli` | `info`, `bench`, `run -- <app>`, `daemon`, config helpers |
+| `src/gui/vkpool_gui.py` | Optional Tk GUI for settings and status |
+| `systemd/vkpool.service` | Optional user service that installs/loads the layer and config |
 
-## Build & Test (Linux)
+## Build & Test
 
 ```bash
-cmake -S packages/vkpool -B packages/vkpool/build -DCMAKE_BUILD_TYPE=Release
-cmake --build packages/vkpool/build -j
-ctest --test-dir packages/vkpool/build --output-on-failure
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
 ```
+
+Machines with a single GPU can simulate several with `VKPOOL_SIMULATE_MULTI_GPU=2`.
+
+## Install (Fedora/RHEL, user-level)
+
+```bash
+git clone https://github.com/nicolascafaldo/vkpool && cd vkpool
+./install.sh              # use --skip-dnf to skip the package-install step
+```
+
+Everything installs under your home directory (`~/.local/...`, `~/.config/vkpool`) except the optional dependency step, which uses `sudo dnf`.
 
 ## Usage
 
-### 1. Inspect Pooled GPUs & Benchmark Cross-GPU Staging
 ```bash
-./packages/vkpool/build/vkpool-cli info
-./packages/vkpool/build/vkpool-cli bench 64
+vkpool-cli info                       # list physical GPUs and pooled view
+vkpool-cli bench 64                   # cross-GPU staging benchmark
+vkpool-cli run -- vulkaninfo --summary
+vkpool-cli run -- <any-vulkan-app> [args]
 ```
 
-### 2. Run Any Unmodified Vulkan App with Unified VRAM
-```bash
-./packages/vkpool/build/vkpool-cli run -- vulkaninfo --summary
-./packages/vkpool/build/vkpool-cli run -- llama-server -m model-30b.gguf -ngl 99
-```
+Once installed, the layer autoloads as an implicit layer. Disable it for one process with `VKPOOL_DISABLE=1`.
 
-### 3. Environment Controls
+### Config
+
+`~/.config/vkpool/config.json` controls the layer and apps it applies to:
+
+- `mode`: `denylist` (attach to every app except those listed) or `allowlist` (attach only to listed apps).
+- Matching is by executable name, so no app-specific logic is built in.
+
+Logs: `~/.local/state/vkpool/vkpool.log`. Live status: `$XDG_RUNTIME_DIR/vkpool/status.json`.
+
+### Environment Controls
+
 | Variable | Default | Description |
 | --- | --- | --- |
-| `VKPOOL_WATERMARK` | `0.90` | Fraction of each GPU's VRAM filled before spilling to the next GPU |
-| `VKPOOL_STAGING_MB` | `32` | Pinned host-RAM staging ring chunk size in MiB |
+| `VKPOOL_DISABLE` | unset | Set to `1` to disable the layer |
+| `VKPOOL_WATERMARK` | `0.90` | Fraction of each GPU's VRAM filled before spilling to the next |
+| `VKPOOL_STAGING_MB` | `32` | Pinned host staging ring chunk size (MiB) |
 | `VKPOOL_RING_DEPTH` | `4` | Pipelined transfer ring depth (`2..8`) |
-| `VKPOOL_DMABUF_P2P` | `1` | Enable `VK_EXT_external_memory_dma_buf` fast path when supported |
-| `VKPOOL_HOST_OVERFLOW` | `1` | Spill to pinned host RAM if combined VRAM is full |
-| `VKPOOL_SIMULATE_MULTI_GPU` | `0` | Create `N` logical slices on single-GPU/Lavapipe hosts for CI & dev testing |
+| `VKPOOL_DMABUF_P2P` | `1` | Use dma-buf P2P fast path when supported |
+| `VKPOOL_HOST_OVERFLOW` | `1` | Spill to host RAM if VRAM is full |
+| `VKPOOL_HOST_GUARD` | `1` | Refuse host allocations that would exhaust free RAM |
+| `VKPOOL_MEMORY_PRIORITY` | `1` | Use `VK_EXT_memory_priority` when available |
+| `VKPOOL_SIMULATE_MULTI_GPU` | `0` | Simulate `N` GPUs on single-GPU/llvmpipe hosts (dev/CI) |
+
+## Notes for LLM runtimes
+
+Since the pool appears as one device, point your runtime at that single device and drop manual multi-device split flags (for example `--device`, `-ts`, `-mg` in llama.cpp).
+
+## License
+
+See the repository for license details.

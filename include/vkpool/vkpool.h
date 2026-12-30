@@ -11,7 +11,7 @@ extern "C" {
 /**
  * vkpool — Application-agnostic Linux Vulkan Multi-GPU Unified VRAM Pool
  *
- * Pools N discrete Vulkan GPUs (e.g., 2x 16 GiB AMD gfx803 / RADV cards) into
+ * Pools N discrete Vulkan GPUs (e.g., 2 discrete GPUs) into
  * one unified virtual VRAM space (e.g., 32 GiB) using:
  *   1. Locality-preserving sequential watermark placement (layer weights stay
  *      contiguous on one card and NEVER migrate across PCIe).

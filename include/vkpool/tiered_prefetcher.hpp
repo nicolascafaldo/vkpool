@@ -17,10 +17,10 @@
 namespace vkpool {
 
 /**
- * Tier 3: Async Double-Buffered 256 GiB RAM-to-VRAM Layer / MoE Expert Prefetcher
+ * Tier 3: Async Double-Buffered host-RAM-to-VRAM Layer / MoE Expert Prefetcher
  *
  * Keeps shared attention layers and hottest MoE experts resident in the 32 GiB
- * combined VRAM hot cache (LRU eviction), while cold experts live in 256 GiB
+ * combined VRAM hot cache (LRU eviction), while cold experts live in host
  * system RAM and are asynchronously DMA-prefetched ahead of compute.
  */
 struct PrefetcherStats {

@@ -15,7 +15,7 @@ namespace vkpool {
 /**
  * Pipelined cross-GPU & host-to-GPU transfer engine.
  *
- * Design for 2x16 GiB AMD gfx803 + 256 GiB system RAM:
+ * Design for multiple discrete GPUs plus large system RAM:
  *  - Pre-allocates persistently mapped, host-coherent staging ring buffers on
  *    every pooled GPU so zero allocations occur on the hot path.
  *  - Uses dedicated VK_QUEUE_TRANSFER_BIT DMA queues when available.

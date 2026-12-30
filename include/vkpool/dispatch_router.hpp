@@ -11,7 +11,7 @@ namespace vkpool {
 /**
  * Pure routing decision engine for multi-GPU compute dispatches.
  *
- * Core principle for high-performance AI inference across 2x16 GiB GPUs:
+ * Core principle for high-performance AI inference across multiple GPUs:
  *   - NEVER migrate large weight tensors across PCIe.
  *   - Route each compute dispatch to the GPU holding the highest weighted byte
  *     score (pinned weights get a 10x gravity multiplier so compute ALWAYS

@@ -1,6 +1,6 @@
 # vkpool Gameplan — Linux Vulkan Multi-GPU Unified VRAM Pool
 
-> Goal: Pool 2× 16 GiB Linux Vulkan GPUs (e.g. AMD `gfx803` / RADV + 256 GiB system RAM) into one unified 32 GiB virtual GPU for AI inference and general Vulkan compute — **without cutting performance** and **without coupling to Llamero**.
+> Goal: Pool multiple Linux Vulkan GPUs into one unified virtual GPU for AI inference and general Vulkan compute, without cutting performance and without coupling to any specific app.
 
 ---
 
@@ -9,7 +9,7 @@
 1. **Never migrate model weights across PCIe**: Weight tensors stay pinned on their home GPU; compute dispatches follow the weights (`DispatchRouter` 10× weight gravity).
 2. **Minimize PCIe crossings to once per forward pass**: Sequential watermark placement (`PlacementPlanner`, default `0.90`) fills GPU 0 with layers `0..N/2` and GPU 1 with layers `N/2+1..N`, so only small activation tensors (KiB–MiB) cross PCIe at the GPU 0 → GPU 1 boundary.
 3. **Overlap PCIe transfers when crossing GPUs**: Use `dma-buf` P2P (`VK_KHR_external_memory_fd` + `VK_EXT_external_memory_dma_buf`) when hardware/RADV supports it, and automatically fall back to a pre-allocated, persistently mapped, pipelined host-RAM staging ring on dedicated `VK_QUEUE_TRANSFER_BIT` DMA queues.
-4. **Application-agnostic isolation**: `packages/vkpool/` has zero imports from Llamero and can be split into its own Git repository at any time.
+4. **Application-agnostic isolation**: vkpool has zero app-specific dependencies and can be split into its own Git repository at any time.
 
 ---
 
@@ -46,10 +46,10 @@
   - `vkQueueSubmit` (zero-overhead passthrough when purely local to GPU 0; automatic `DispatchRouter` + `TransferEngine` replay when touching GPU 1..N-1 buffers!)
 - [x] Upgrade `test_layer_e2e` to execute a real 2-layer SPIR-V compute workload using **only standard unmodified Vulkan API calls** across GPU 0 and GPU 1 and verify exact floating-point output
 
-### Phase 4 — Opt-In Llamero Integration Toggle (Zero Coupling) *(Completed)*
-- [x] Inspect Llamero's backend/server launch path (`server/lifecycle.ts`, `shared/types.ts`, `server/configStore.ts`)
+### Phase 4 — Opt-In host app Integration Toggle (Zero Coupling) *(Completed)*
+- [x] Inspect host app's backend/server launch path (`server/lifecycle.ts`, `shared/types.ts`, `server/configStore.ts`)
 - [x] Add optional `vulkanGpuPool` toggle (`models.yaml` / Settings UI / `LLAMERO_USE_VKPOOL=1`) that injects `VK_LAYER_PATH` + `VK_INSTANCE_LAYERS=VK_LAYER_VKPOOL_unified_vram` when launching `llama-server` if `packages/vkpool/build/VkLayer_vkpool.json` is built
-- [x] Keep `packages/vkpool/` 100% independent of Llamero (zero references or imports back to Llamero)
+- [x] Keep `packages/vkpool/` 100% independent of host app (zero references or imports back to host app)
 
 ### Phase 5 — Real Hardware Validation Checklist (Dual `gfx803` Linux Box)
 - [ ] Run `./packages/vkpool/build/vkpool-cli info` on the dual 16 GiB `gfx803` host and confirm both cards + 32 GiB combined VRAM
