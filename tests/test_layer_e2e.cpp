@@ -124,6 +124,13 @@ int main() {
     VkPhysicalDevice phys = VK_NULL_HANDLE;
     VKPOOL_CHECK(vkEnumeratePhysicalDevices(instance, &count, &phys) == VK_SUCCESS && count == 1);
 
+    uint32_t group_count = 0;
+    VKPOOL_CHECK(vkEnumeratePhysicalDeviceGroups(instance, &group_count, nullptr) == VK_SUCCESS && group_count == 1);
+    VkPhysicalDeviceGroupProperties group_props{};
+    group_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
+    VKPOOL_CHECK(vkEnumeratePhysicalDeviceGroups(instance, &group_count, &group_props) == VK_SUCCESS && group_count == 1);
+    VKPOOL_CHECK(group_props.physicalDeviceCount == 1 && group_props.physicalDevices[0] == phys);
+
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(phys, &props);
     std::string dev_name(props.deviceName);
@@ -853,6 +860,52 @@ int main() {
         VKPOOL_CHECK(pval != nullptr && std::strcmp(pval, "1") == 0);
         vkDestroyInstance(p_inst, nullptr);
         std::remove(tmp_cfg.c_str());
+    }
+
+    // Verify bypassed/denylisted applications create raw VkDevice and call vkGetDeviceQueue cleanly
+    {
+        const std::string tmp_cfg = "/tmp/vkpool_e2e_bypass_" + std::to_string(static_cast<long long>(getpid())) + ".json";
+        {
+            std::ofstream cf(tmp_cfg);
+            VKPOOL_CHECK(cf.is_open());
+            cf << "{ \"enabled\": false, \"mode\": \"disabled\" }\n";
+        }
+        setenv("VKPOOL_CONFIG", tmp_cfg.c_str(), 1);
+
+        VkApplicationInfo b_ai{};
+        b_ai.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        b_ai.pApplicationName = "test_layer_e2e_bypass";
+        b_ai.apiVersion = VK_API_VERSION_1_2;
+        VkInstanceCreateInfo b_ici{};
+        b_ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        b_ici.pApplicationInfo = &b_ai;
+        VkInstance b_inst = VK_NULL_HANDLE;
+        VKPOOL_CHECK(vkCreateInstance(&b_ici, nullptr, &b_inst) == VK_SUCCESS);
+
+        uint32_t b_cnt = 0;
+        VKPOOL_CHECK(vkEnumeratePhysicalDevices(b_inst, &b_cnt, nullptr) == VK_SUCCESS && b_cnt >= 1);
+        std::vector<VkPhysicalDevice> b_phys(b_cnt);
+        VKPOOL_CHECK(vkEnumeratePhysicalDevices(b_inst, &b_cnt, b_phys.data()) == VK_SUCCESS);
+
+        float q_prio = 1.0f;
+        VkDeviceQueueCreateInfo b_qci{};
+        b_qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        b_qci.queueFamilyIndex = 0;
+        b_qci.queueCount = 1;
+        b_qci.pQueuePriorities = &q_prio;
+        VkDeviceCreateInfo b_dci{};
+        b_dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        b_dci.queueCreateInfoCount = 1;
+        b_dci.pQueueCreateInfos = &b_qci;
+        VkDevice b_dev = VK_NULL_HANDLE;
+        VKPOOL_CHECK(vkCreateDevice(b_phys[0], &b_dci, nullptr, &b_dev) == VK_SUCCESS);
+        VkQueue b_q = VK_NULL_HANDLE;
+        vkGetDeviceQueue(b_dev, 0, 0, &b_q);
+        VKPOOL_CHECK(b_q != VK_NULL_HANDLE);
+        vkDestroyDevice(b_dev, nullptr);
+        vkDestroyInstance(b_inst, nullptr);
+        std::remove(tmp_cfg.c_str());
+        unsetenv("VKPOOL_CONFIG");
     }
 
     std::cout << "[PASS] test_layer_e2e (unmodified Vulkan 2-layer SPIR-V compute across GPU 0 + GPU 1!)\n";

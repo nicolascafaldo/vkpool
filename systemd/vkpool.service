@@ -6,10 +6,10 @@ After=default.target network-online.target
 Type=simple
 Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
 Environment="LD_LIBRARY_PATH=%h/.local/lib64:%h/.local/lib"
-ExecStartPre=/bin/sh -c 'mkdir -p "%h/.local/share/vulkan/implicit_layer.d" "%h/.config/vkpool" "%h/.local/state/vkpool"; if [ -f "%h/.local/share/vkpool/VkLayer_vkpool.json" ]; then ln -sf "%h/.local/share/vkpool/VkLayer_vkpool.json" "%h/.local/share/vulkan/implicit_layer.d/VkLayer_vkpool.json"; fi'
+ExecStartPre=/bin/sh -c 'mkdir -p "%h/.local/share/vulkan/implicit_layer.d" "%h/.config/vkpool" "%h/.local/state/vkpool"; if [ -f "%h/.local/share/vkpool/VkLayer_vkpool.json" ]; then ln -sf "%h/.local/share/vkpool/VkLayer_vkpool.json" "%h/.local/share/vulkan/implicit_layer.d/VkLayer_vkpool.json"; if [ -n "$XDG_DATA_HOME" ] && [ "$XDG_DATA_HOME" != "%h/.local/share" ]; then mkdir -p "$XDG_DATA_HOME/vulkan/implicit_layer.d" && ln -sf "%h/.local/share/vkpool/VkLayer_vkpool.json" "$XDG_DATA_HOME/vulkan/implicit_layer.d/VkLayer_vkpool.json"; fi; fi'
 ExecStart=%h/.local/bin/vkpool-cli daemon
 ExecReload=/bin/kill -HUP $MAINPID
-ExecStopPost=/bin/rm -f "%h/.local/share/vulkan/implicit_layer.d/VkLayer_vkpool.json"
+ExecStopPost=/bin/sh -c 'rm -f "%h/.local/share/vulkan/implicit_layer.d/VkLayer_vkpool.json"; if [ -n "$XDG_DATA_HOME" ]; then rm -f "$XDG_DATA_HOME/vulkan/implicit_layer.d/VkLayer_vkpool.json"; fi'
 Restart=on-failure
 RestartSec=2
 

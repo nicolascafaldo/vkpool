@@ -112,6 +112,14 @@ if(VKPOOL_BUILD_LAYER)
         ${CMAKE_CURRENT_BINARY_DIR}/VkLayer_vkpool.json
         @ONLY
     )
+
+    # Also generate an XDG implicit_layer.d manifest for testing pure implicit auto-loading
+    set(VKPOOL_LAYER_LIB_PATH "${CMAKE_CURRENT_BINARY_DIR}/libVkLayer_vkpool.so")
+    configure_file(
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/layer/VkLayer_vkpool.json.in
+        ${CMAKE_CURRENT_BINARY_DIR}/test_xdg_data/vulkan/implicit_layer.d/VkLayer_vkpool.json
+        @ONLY
+    )
 endif()
 
 # ---------------------------------------------------------------------------
@@ -246,6 +254,10 @@ if(VKPOOL_BUILD_TESTS)
         add_test(NAME layer_e2e_unified_vram COMMAND test_layer_e2e)
         set_tests_properties(layer_e2e_unified_vram PROPERTIES
             ENVIRONMENT "VK_LAYER_PATH=${CMAKE_CURRENT_BINARY_DIR};VK_INSTANCE_LAYERS=VK_LAYER_VKPOOL_unified_vram;VKPOOL_SIMULATE_MULTI_GPU=2"
+        )
+        add_test(NAME layer_implicit_autoload COMMAND test_layer_e2e)
+        set_tests_properties(layer_implicit_autoload PROPERTIES
+            ENVIRONMENT "XDG_DATA_HOME=${CMAKE_CURRENT_BINARY_DIR}/test_xdg_data;VKPOOL_SIMULATE_MULTI_GPU=2"
         )
     endif()
 

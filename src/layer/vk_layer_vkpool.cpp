@@ -84,6 +84,8 @@ struct InstanceDispatch {
     PFN_vkGetInstanceProcAddr GetInstanceProcAddr = nullptr;
     PFN_vkDestroyInstance DestroyInstance = nullptr;
     PFN_vkEnumeratePhysicalDevices EnumeratePhysicalDevices = nullptr;
+    PFN_vkEnumeratePhysicalDeviceGroups EnumeratePhysicalDeviceGroups = nullptr;
+    PFN_vkEnumeratePhysicalDeviceGroupsKHR EnumeratePhysicalDeviceGroupsKHR = nullptr;
     PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties = nullptr;
     PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2 = nullptr;
     PFN_vkGetPhysicalDeviceFeatures GetPhysicalDeviceFeatures = nullptr;
@@ -351,6 +353,7 @@ struct LayerExecSlot {
 struct DeviceState {
     VkDevice primary_device = VK_NULL_HANDLE;
     InstanceState* instance_state = nullptr;
+    bool bypass = false;
     DeviceDispatch next{};
     VkPhysicalDeviceMemoryProperties primary_mem_props{};
     uint32_t primary_compute_qf = 0;
@@ -564,22 +567,42 @@ bool query_safe_host_ram_bytes(uint64_t* out_safe_avail) {
     return true;
 }
 
+uint32_t find_primary_vram_heap_index(const VkPhysicalDeviceMemoryProperties& mem_props, uint64_t* out_other_dl_bytes) {
+    uint32_t best_idx = UINT32_MAX;
+    uint64_t best_size = 0;
+    uint64_t total_dl = 0;
+    for (uint32_t i = 0; i < mem_props.memoryHeapCount; ++i) {
+        if (mem_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+            total_dl += mem_props.memoryHeaps[i].size;
+            if (best_idx == UINT32_MAX || mem_props.memoryHeaps[i].size > best_size) {
+                best_idx = i;
+                best_size = mem_props.memoryHeaps[i].size;
+            }
+        }
+    }
+    if (out_other_dl_bytes) {
+        *out_other_dl_bytes = (best_idx != UINT32_MAX && total_dl > best_size) ? (total_dl - best_size) : 0;
+    }
+    if (best_idx == UINT32_MAX && mem_props.memoryHeapCount > 0) {
+        best_idx = 0;
+    }
+    return best_idx;
+}
+
 void patch_memory_properties(const InstanceState* inst, VkPhysicalDeviceMemoryProperties* mem_props) {
     if (!inst || !mem_props || inst->members.size() <= 1) return;
     const uint64_t combined_vram = sum_member_vram(inst);
-
-    bool patched = false;
-    for (uint32_t i = 0; i < mem_props->memoryHeapCount; ++i) {
-        if (mem_props->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
-            mem_props->memoryHeaps[i].size = combined_vram;
-            patched = true;
-            break;
-        }
-    }
-    if (!patched && mem_props->memoryHeapCount > 0) {
-        mem_props->memoryHeaps[0].size = combined_vram;
+    uint64_t other_dl = 0;
+    const uint32_t target_heap = find_primary_vram_heap_index(*mem_props, &other_dl);
+    if (target_heap != UINT32_MAX) {
+        // Preserve smaller DEVICE_LOCAL heaps (e.g. 256 MiB non-ReBAR BAR on Mesa RADV)
+        // and place the pooled VRAM capacity into the primary DEVICE_LOCAL heap.
+        mem_props->memoryHeaps[target_heap].size =
+            (combined_vram > other_dl) ? (combined_vram - other_dl) : combined_vram;
     }
 }
+
+thread_local bool g_in_internal_init = false;
 
 bool ensure_secondary_mgr(DeviceState* dstate) {
     if (!dstate || dstate->member_count <= 1) return false;
@@ -588,13 +611,10 @@ bool ensure_secondary_mgr(DeviceState* dstate) {
     if (dstate->secondary_init_attempted) return false;
     dstate->secondary_init_attempted = true;
 
-    const char* prev_layers = std::getenv("VK_INSTANCE_LAYERS");
-    std::string saved_layers = prev_layers ? prev_layers : "";
-    const char* prev_disable = std::getenv("VKPOOL_DISABLE");
-    std::string saved_disable = prev_disable ? prev_disable : "";
-
-    unsetenv("VK_INSTANCE_LAYERS");
-    setenv("VKPOOL_DISABLE", "1", 1);
+    struct InternalInitScope {
+        InternalInitScope() { g_in_internal_init = true; }
+        ~InternalInitScope() { g_in_internal_init = false; }
+    } init_scope;
 
     auto mgr = std::make_unique<vkpool::DeviceManager>();
     const uint32_t sim_count = read_env_u32("VKPOOL_SIMULATE_MULTI_GPU", 0);
@@ -616,12 +636,6 @@ bool ensure_secondary_mgr(DeviceState* dstate) {
         }
     }
 
-    if (prev_layers) setenv("VK_INSTANCE_LAYERS", saved_layers.c_str(), 1);
-    if (prev_disable) {
-        setenv("VKPOOL_DISABLE", saved_disable.c_str(), 1);
-    } else {
-        unsetenv("VKPOOL_DISABLE");
-    }
     return dstate->secondary_mgr != nullptr;
 }
 
@@ -2129,7 +2143,20 @@ static bool matches_app_list(
             }
         } else {
             if (entry == comm || entry == exe_base || entry == exe_path) return true;
-            if (!cmdline_joined.empty() && cmdline_joined.find(entry) != std::string::npos) return true;
+            if (!cmdline_joined.empty()) {
+                size_t pos = 0;
+                while (pos < cmdline_joined.size()) {
+                    while (pos < cmdline_joined.size() && cmdline_joined[pos] == ' ') ++pos;
+                    if (pos >= cmdline_joined.size()) break;
+                    size_t end = cmdline_joined.find(' ', pos);
+                    if (end == std::string::npos) end = cmdline_joined.size();
+                    std::string tok = cmdline_joined.substr(pos, end - pos);
+                    size_t sl = tok.rfind('/');
+                    std::string tok_base = (sl != std::string::npos) ? tok.substr(sl + 1) : tok;
+                    if (entry == tok || entry == tok_base) return true;
+                    pos = end + 1;
+                }
+            }
         }
     }
     return false;
@@ -2382,7 +2409,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateInstance(
     auto next_create = reinterpret_cast<PFN_vkCreateInstance>(next_gipa(VK_NULL_HANDLE, "vkCreateInstance"));
     if (!next_create) return VK_ERROR_INITIALIZATION_FAILED;
 
-    const bool bypass = apply_layer_config_and_check_bypass();
+    const bool is_internal_core =
+        g_in_internal_init ||
+        (pCreateInfo && pCreateInfo->pApplicationInfo && pCreateInfo->pApplicationInfo->pEngineName &&
+         std::strcmp(pCreateInfo->pApplicationInfo->pEngineName, "vkpool_core") == 0);
+    const bool bypass = is_internal_core ? true : apply_layer_config_and_check_bypass();
 
     VkResult res = next_create(pCreateInfo, pAllocator, pInstance);
     if (res != VK_SUCCESS) return res;
@@ -2395,6 +2426,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateInstance(
         reinterpret_cast<PFN_vkDestroyInstance>(next_gipa(*pInstance, "vkDestroyInstance"));
     state->next.EnumeratePhysicalDevices =
         reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(next_gipa(*pInstance, "vkEnumeratePhysicalDevices"));
+    state->next.EnumeratePhysicalDeviceGroups =
+        reinterpret_cast<PFN_vkEnumeratePhysicalDeviceGroups>(
+            next_gipa(*pInstance, "vkEnumeratePhysicalDeviceGroups")
+        );
+    state->next.EnumeratePhysicalDeviceGroupsKHR =
+        reinterpret_cast<PFN_vkEnumeratePhysicalDeviceGroupsKHR>(
+            next_gipa(*pInstance, "vkEnumeratePhysicalDeviceGroupsKHR")
+        );
     state->next.GetPhysicalDeviceProperties =
         reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(next_gipa(*pInstance, "vkGetPhysicalDeviceProperties"));
     state->next.GetPhysicalDeviceProperties2 =
@@ -2469,6 +2508,53 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_EnumeratePhysicalDevices(
     }
     pPhysicalDevices[0] = inst->virtual_phys;
     *pPhysicalDeviceCount = 1;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkpool_EnumeratePhysicalDeviceGroups(
+    VkInstance instance,
+    uint32_t* pPhysicalDeviceGroupCount,
+    VkPhysicalDeviceGroupProperties* pPhysicalDeviceGroupProperties
+) {
+    InstanceState* inst = get_instance_state(instance);
+    if (!inst || !pPhysicalDeviceGroupCount) return VK_ERROR_INITIALIZATION_FAILED;
+
+    if (inst->bypass) {
+        if (inst->next.EnumeratePhysicalDeviceGroups) {
+            return inst->next.EnumeratePhysicalDeviceGroups(
+                instance, pPhysicalDeviceGroupCount, pPhysicalDeviceGroupProperties
+            );
+        }
+        if (inst->next.EnumeratePhysicalDeviceGroupsKHR) {
+            return inst->next.EnumeratePhysicalDeviceGroupsKHR(
+                instance, pPhysicalDeviceGroupCount, pPhysicalDeviceGroupProperties
+            );
+        }
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    ensure_enumerated(inst);
+    if (inst->virtual_phys == VK_NULL_HANDLE) {
+        *pPhysicalDeviceGroupCount = 0;
+        return VK_SUCCESS;
+    }
+
+    if (!pPhysicalDeviceGroupProperties) {
+        *pPhysicalDeviceGroupCount = 1;
+        return VK_SUCCESS;
+    }
+    if (*pPhysicalDeviceGroupCount == 0) {
+        return VK_INCOMPLETE;
+    }
+
+    void* saved_pnext = pPhysicalDeviceGroupProperties[0].pNext;
+    pPhysicalDeviceGroupProperties[0] = VkPhysicalDeviceGroupProperties{};
+    pPhysicalDeviceGroupProperties[0].sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
+    pPhysicalDeviceGroupProperties[0].pNext = saved_pnext;
+    pPhysicalDeviceGroupProperties[0].physicalDeviceCount = 1;
+    pPhysicalDeviceGroupProperties[0].physicalDevices[0] = inst->virtual_phys;
+    pPhysicalDeviceGroupProperties[0].subsetAllocation = VK_FALSE;
+    *pPhysicalDeviceGroupCount = 1;
     return VK_SUCCESS;
 }
 
@@ -2705,24 +2791,24 @@ VKAPI_ATTR void VKAPI_CALL vkpool_GetPhysicalDeviceMemoryProperties2(
     } else {
         inst->next.GetPhysicalDeviceMemoryProperties(physicalDevice, &pMemoryProperties->memoryProperties);
     }
+    VkPhysicalDeviceMemoryProperties raw_mem_props = pMemoryProperties->memoryProperties;
     patch_memory_properties(inst, &pMemoryProperties->memoryProperties);
 
     if (inst->members.size() > 1 && pMemoryProperties) {
         const uint64_t combined_vram = sum_member_vram(inst);
+        uint64_t other_dl = 0;
+        const uint32_t target_heap = find_primary_vram_heap_index(raw_mem_props, &other_dl);
         uint64_t safe_host_avail = 0;
         const bool have_host_budget = query_safe_host_ram_bytes(&safe_host_avail);
         auto* next_struct = reinterpret_cast<VkBaseOutStructure*>(pMemoryProperties->pNext);
         while (next_struct) {
             if (next_struct->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
                 auto* budget = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(next_struct);
-                bool patched_vram = false;
                 for (uint32_t i = 0; i < pMemoryProperties->memoryProperties.memoryHeapCount; ++i) {
-                    if (pMemoryProperties->memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
-                        if (!patched_vram) {
-                            budget->heapBudget[i] = combined_vram;
-                            patched_vram = true;
-                        }
-                    } else if (have_host_budget) {
+                    if (i == target_heap) {
+                        budget->heapBudget[i] = (combined_vram > other_dl) ? (combined_vram - other_dl) : combined_vram;
+                    } else if (!(pMemoryProperties->memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+                               have_host_budget) {
                         budget->heapBudget[i] = std::min<uint64_t>(budget->heapBudget[i], safe_host_avail);
                     }
                 }
@@ -2766,7 +2852,19 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateDevice(
     if (!next_create_dev) return VK_ERROR_INITIALIZATION_FAILED;
 
     if (inst->bypass) {
-        return next_create_dev(physicalDevice, pCreateInfo, pAllocator, pDevice);
+        VkResult bres = next_create_dev(physicalDevice, pCreateInfo, pAllocator, pDevice);
+        if (bres == VK_SUCCESS && pDevice && *pDevice != VK_NULL_HANDLE) {
+            auto bstate = std::make_unique<DeviceState>();
+            bstate->primary_device = *pDevice;
+            bstate->instance_state = inst;
+            bstate->bypass = true;
+            bstate->next.GetDeviceProcAddr = next_gdpa;
+            bstate->next.DestroyDevice =
+                reinterpret_cast<PFN_vkDestroyDevice>(next_gdpa(*pDevice, "vkDestroyDevice"));
+            std::lock_guard<std::mutex> lock(g_global_mutex);
+            g_devices[dispatch_key(*pDevice)] = std::move(bstate);
+        }
+        return bres;
     }
 
     ensure_enumerated(inst);
@@ -2983,6 +3081,12 @@ VKAPI_ATTR void VKAPI_CALL vkpool_DestroyDevice(
         }
     }
     if (!dstate) return;
+    if (dstate->bypass) {
+        if (dstate->next.DestroyDevice) {
+            dstate->next.DestroyDevice(device, pAllocator);
+        }
+        return;
+    }
     if (!dstate->pid_telemetry_path.empty()) {
         std::remove(dstate->pid_telemetry_path.c_str());
     }
@@ -5438,6 +5542,16 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_DeviceWaitIdle(VkDevice device) {
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkpool_GetDeviceProcAddr(VkDevice device, const char* pName) {
     if (!pName) return nullptr;
+    if (device != VK_NULL_HANDLE) {
+        DeviceState* dstate = get_device_state(device);
+        if (dstate && dstate->bypass) {
+            if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0)
+                return reinterpret_cast<PFN_vkVoidFunction>(vkpool_GetDeviceProcAddr);
+            if (std::strcmp(pName, "vkDestroyDevice") == 0)
+                return reinterpret_cast<PFN_vkVoidFunction>(vkpool_DestroyDevice);
+            return dstate->next.GetDeviceProcAddr ? dstate->next.GetDeviceProcAddr(device, pName) : nullptr;
+        }
+    }
 #define INTERCEPT_DEV(name) \
     if (std::strcmp(pName, "vk" #name) == 0) return reinterpret_cast<PFN_vkVoidFunction>(vkpool_##name)
 
@@ -5547,6 +5661,9 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkpool_GetInstanceProcAddr(VkInstance i
         return reinterpret_cast<PFN_vkVoidFunction>(vkpool_DestroyInstance);
     if (std::strcmp(pName, "vkEnumeratePhysicalDevices") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(vkpool_EnumeratePhysicalDevices);
+    if (std::strcmp(pName, "vkEnumeratePhysicalDeviceGroups") == 0 ||
+        std::strcmp(pName, "vkEnumeratePhysicalDeviceGroupsKHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(vkpool_EnumeratePhysicalDeviceGroups);
     if (std::strcmp(pName, "vkGetPhysicalDeviceFeatures") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(vkpool_GetPhysicalDeviceFeatures);
     if (std::strcmp(pName, "vkGetPhysicalDeviceFeatures2") == 0 ||

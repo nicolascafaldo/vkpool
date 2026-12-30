@@ -122,6 +122,10 @@ fi
 echo "[4/5] Installing consolidated systemd user service (vkpool.service)..."
 cp -f "${REPO_DIR}/systemd/vkpool.service" "${SYSTEMD_USER_DIR}/vkpool.service"
 systemctl --user daemon-reload 2>/dev/null || true
+if systemctl --user is-active --quiet vkpool.service 2>/dev/null; then
+    echo "Restarting running vkpool.service to apply updated layer & daemon..."
+    systemctl --user restart vkpool.service || true
+fi
 
 echo "[5/5] Checking PATH..."
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
