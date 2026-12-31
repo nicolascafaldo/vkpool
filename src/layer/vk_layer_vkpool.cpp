@@ -206,6 +206,7 @@ struct PooledMemoryRecord {
     bool is_device_local = false;
     bool is_host_visible = false;
     bool is_host_overflow = false;
+    int32_t planner_device = -2; // -2 = none, -1 = host overflow, >=0 = GPU index
 };
 
 struct ShadowCopy {
@@ -371,6 +372,7 @@ struct DeviceState {
 
     uint32_t member_count = 1;
     bool primary_has_memory_priority = false;
+    std::atomic<bool> has_secondary_allocs{false};
     std::atomic<uint64_t> total_dispatches{0};
     std::atomic<uint64_t> cross_gpu_transfers{0};
     std::atomic<int64_t> last_telemetry_ms{0};
@@ -446,18 +448,48 @@ struct DeferredShutdownQueue {
 std::mutex g_global_mutex;
 std::unordered_map<void*, std::unique_ptr<InstanceState>> g_instances;
 std::unordered_map<void*, std::unique_ptr<DeviceState>> g_devices;
+std::atomic<uint64_t> g_instance_epoch{1};
+std::atomic<uint64_t> g_device_epoch{1};
 DeferredShutdownQueue g_deferred_shutdown;
 
 InstanceState* get_instance_state(void* dispatchable_handle) {
+    void* key = dispatch_key(dispatchable_handle);
+    thread_local void* tls_key = nullptr;
+    thread_local InstanceState* tls_state = nullptr;
+    thread_local uint64_t tls_epoch = 0;
+    const uint64_t cur_epoch = g_instance_epoch.load(std::memory_order_acquire);
+    if (tls_epoch == cur_epoch && tls_key == key && tls_state != nullptr) {
+        return tls_state;
+    }
     std::lock_guard<std::mutex> lock(g_global_mutex);
-    auto it = g_instances.find(dispatch_key(dispatchable_handle));
-    return it == g_instances.end() ? nullptr : it->second.get();
+    auto it = g_instances.find(key);
+    InstanceState* res = (it == g_instances.end()) ? nullptr : it->second.get();
+    if (res) {
+        tls_key = key;
+        tls_state = res;
+        tls_epoch = g_instance_epoch.load(std::memory_order_relaxed);
+    }
+    return res;
 }
 
 DeviceState* get_device_state(void* dispatchable_device_handle) {
+    void* key = dispatch_key(dispatchable_device_handle);
+    thread_local void* tls_key = nullptr;
+    thread_local DeviceState* tls_state = nullptr;
+    thread_local uint64_t tls_epoch = 0;
+    const uint64_t cur_epoch = g_device_epoch.load(std::memory_order_acquire);
+    if (tls_epoch == cur_epoch && tls_key == key && tls_state != nullptr) {
+        return tls_state;
+    }
     std::lock_guard<std::mutex> lock(g_global_mutex);
-    auto it = g_devices.find(dispatch_key(dispatchable_device_handle));
-    return it == g_devices.end() ? nullptr : it->second.get();
+    auto it = g_devices.find(key);
+    DeviceState* res = (it == g_devices.end()) ? nullptr : it->second.get();
+    if (res) {
+        tls_key = key;
+        tls_state = res;
+        tls_epoch = g_device_epoch.load(std::memory_order_relaxed);
+    }
+    return res;
 }
 
 void ensure_enumerated(InstanceState* inst) {
@@ -2536,6 +2568,7 @@ VKAPI_ATTR void VKAPI_CALL vkpool_DestroyInstance(
         if (it != g_instances.end()) {
             next_destroy = it->second->next.DestroyInstance;
             g_instances.erase(it);
+            g_instance_epoch.fetch_add(1, std::memory_order_release);
         }
     }
     if (next_destroy) next_destroy(instance, pAllocator);
@@ -3138,6 +3171,7 @@ VKAPI_ATTR void VKAPI_CALL vkpool_DestroyDevice(
         if (it != g_devices.end()) {
             dstate = std::move(it->second);
             g_devices.erase(it);
+            g_device_epoch.fetch_add(1, std::memory_order_release);
         }
     }
     if (!dstate) return;
@@ -3281,12 +3315,27 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
     }
 
     int32_t chosen = 0;
-    if (is_device_local && dstate->planner && has_secondaries && !force_gpu0_bda) {
-        chosen = dstate->planner->plan_and_reserve(
-            static_cast<size_t>(pAllocateInfo->allocationSize),
-            VKPOOL_HINT_AUTO
-        );
+    int32_t reserved_dev = -2;
+    const size_t alloc_sz = static_cast<size_t>(pAllocateInfo->allocationSize);
+    if (is_device_local && dstate->planner && has_secondaries) {
+        if (force_gpu0_bda) {
+            chosen = 0;
+            dstate->planner->reserve_device(0, alloc_sz);
+            reserved_dev = 0;
+        } else {
+            chosen = dstate->planner->plan_and_reserve(alloc_sz, VKPOOL_HINT_AUTO);
+            if (chosen >= -1) {
+                reserved_dev = chosen;
+            }
+        }
     }
+
+    auto release_reserved = [&]() {
+        if (reserved_dev >= -1 && dstate->planner) {
+            dstate->planner->release(reserved_dev, alloc_sz);
+            reserved_dev = -2;
+        }
+    };
 
     auto try_host_overflow = [&]() -> VkResult {
         if (!is_device_local || read_env_u32("VKPOOL_HOST_OVERFLOW", 1) == 0) {
@@ -3297,30 +3346,49 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
             pAllocateInfo->allocationSize > safe_host_avail) {
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
-        // Prefer true system RAM (HOST_VISIBLE | HOST_COHERENT without DEVICE_LOCAL_BIT)
-        // so we never hit the small 256 MiB ReBAR heap when spilling to host RAM.
-        uint32_t host_mtype = vkpool::DeviceManager::find_memory_type(
-            dstate->primary_mem_props, UINT32_MAX,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+        // Prefer true system RAM (HOST_VISIBLE | HOST_COHERENT WITHOUT DEVICE_LOCAL_BIT)
+        // so we never hit the small 256 MiB ReBAR/BAR heap when spilling to host RAM.
+        auto find_sysram_type = [&](VkMemoryPropertyFlags req_flags, bool require_non_device_local) -> uint32_t {
+            uint32_t best = UINT32_MAX;
+            VkDeviceSize best_heap = 0;
+            for (uint32_t i = 0; i < dstate->primary_mem_props.memoryTypeCount; ++i) {
+                const auto& mt = dstate->primary_mem_props.memoryTypes[i];
+                if ((mt.propertyFlags & req_flags) != req_flags) continue;
+                if (require_non_device_local && (mt.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+                    continue;
+                }
+                const VkDeviceSize heap_sz =
+                    mt.heapIndex < dstate->primary_mem_props.memoryHeapCount
+                        ? dstate->primary_mem_props.memoryHeaps[mt.heapIndex].size
+                        : 0;
+                if (best == UINT32_MAX || heap_sz > best_heap) {
+                    best = i;
+                    best_heap = heap_sz;
+                }
+            }
+            return best;
+        };
+        uint32_t host_mtype = find_sysram_type(
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+            true
         );
         if (host_mtype == UINT32_MAX) {
-            host_mtype = vkpool::DeviceManager::find_memory_type(
-                dstate->primary_mem_props, UINT32_MAX,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            host_mtype = find_sysram_type(
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                true
             );
         }
         if (host_mtype == UINT32_MAX) {
-            host_mtype = vkpool::DeviceManager::find_memory_type(
-                dstate->primary_mem_props, UINT32_MAX,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0
+            host_mtype = find_sysram_type(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, true);
+        }
+        if (host_mtype == UINT32_MAX) {
+            host_mtype = find_sysram_type(
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                false
             );
         }
         if (host_mtype == UINT32_MAX) {
-            host_mtype = vkpool::DeviceManager::find_memory_type(
-                dstate->primary_mem_props, UINT32_MAX, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0
-            );
+            host_mtype = find_sysram_type(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, false);
         }
         if (host_mtype == UINT32_MAX) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
@@ -3328,6 +3396,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
         host_ai.memoryTypeIndex = host_mtype;
         VkResult hres = dstate->next.AllocateMemory(device, &host_ai, pAllocator, pMemory);
         if (hres == VK_SUCCESS) {
+            if (dstate->planner && has_secondaries && reserved_dev != -1) {
+                release_reserved();
+                dstate->planner->reserve_device(-1, alloc_sz);
+                reserved_dev = -1;
+            }
             auto rec = std::make_unique<PooledMemoryRecord>();
             rec->owner_device = 0;
             rec->real_memory = *pMemory;
@@ -3336,6 +3409,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
             rec->is_device_local = false;
             rec->is_host_visible = true;
             rec->is_host_overflow = true;
+            rec->planner_device = reserved_dev;
             std::unique_lock<std::shared_mutex> lock(dstate->mu);
             dstate->memories[reinterpret_cast<uint64_t>(*pMemory)] = std::move(rec);
         }
@@ -3345,18 +3419,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
     if (chosen == -1) {
         VkResult hres = try_host_overflow();
         if (hres == VK_SUCCESS) return VK_SUCCESS;
-        if (dstate->planner) {
-            dstate->planner->release(-1, static_cast<size_t>(pAllocateInfo->allocationSize));
-        }
+        release_reserved();
         chosen = 0;
     } else if (chosen < 0) {
         chosen = 0;
     }
 
     if (chosen > 0 && !ensure_secondary_mgr(dstate)) {
-        if (dstate->planner) {
-            dstate->planner->release(chosen, static_cast<size_t>(pAllocateInfo->allocationSize));
-        }
+        release_reserved();
         chosen = 0;
     }
 
@@ -3366,6 +3436,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
         uint64_t safe_host_avail = 0;
         if (query_safe_host_ram_bytes(&safe_host_avail) &&
             pAllocateInfo->allocationSize > safe_host_avail) {
+            release_reserved();
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
     }
@@ -3383,13 +3454,16 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
             use_ai = &prio_ai;
         }
         VkResult res = dstate->next.AllocateMemory(device, use_ai, pAllocator, pMemory);
-        if (res != VK_SUCCESS && is_device_local && has_secondaries && ensure_secondary_mgr(dstate)) {
-            if (dstate->planner) {
-                dstate->planner->release(0, static_cast<size_t>(pAllocateInfo->allocationSize));
-            }
+        if (res != VK_SUCCESS && is_device_local && !force_gpu0_bda && has_secondaries && ensure_secondary_mgr(dstate)) {
+            release_reserved();
             chosen = 1;
         } else {
             if (res == VK_SUCCESS) {
+                if (is_device_local && dstate->planner && has_secondaries && reserved_dev != 0) {
+                    release_reserved();
+                    dstate->planner->reserve_device(0, alloc_sz);
+                    reserved_dev = 0;
+                }
                 auto rec = std::make_unique<PooledMemoryRecord>();
                 rec->owner_device = 0;
                 rec->real_memory = *pMemory;
@@ -3397,12 +3471,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
                 rec->memory_type_index = mem_idx;
                 rec->is_device_local = is_device_local;
                 rec->is_host_visible = is_host_visible;
+                rec->planner_device = reserved_dev;
                 std::unique_lock<std::shared_mutex> lock(dstate->mu);
                 dstate->memories[reinterpret_cast<uint64_t>(*pMemory)] = std::move(rec);
             } else {
-                if (is_device_local && dstate->planner && has_secondaries) {
-                    dstate->planner->release(0, static_cast<size_t>(pAllocateInfo->allocationSize));
-                }
+                release_reserved();
                 VkResult hres = try_host_overflow();
                 if (hres == VK_SUCCESS) return VK_SUCCESS;
             }
@@ -3434,12 +3507,17 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
         }
     }
     if (sec_res != VK_SUCCESS) {
-        if (dstate->planner) dstate->planner->release(chosen, static_cast<size_t>(pAllocateInfo->allocationSize));
+        release_reserved();
         VkResult hres = try_host_overflow();
         if (hres == VK_SUCCESS) return VK_SUCCESS;
         return sec_res;
     }
     chosen = static_cast<int32_t>(actual_sec);
+    if (dstate->planner && has_secondaries && reserved_dev != chosen) {
+        release_reserved();
+        dstate->planner->reserve_device(chosen, alloc_sz);
+        reserved_dev = chosen;
+    }
 
     auto rec = std::make_unique<PooledMemoryRecord>();
     rec->owner_device = static_cast<uint32_t>(chosen);
@@ -3448,6 +3526,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
     rec->memory_type_index = sec_ai.memoryTypeIndex;
     rec->is_device_local = true;
     rec->is_host_visible = false;
+    rec->planner_device = reserved_dev;
 
     auto* raw_ptr = rec.get();
     VkDeviceMemory synth_handle = reinterpret_cast<VkDeviceMemory>(raw_ptr);
@@ -3455,6 +3534,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_AllocateMemory(
         std::unique_lock<std::shared_mutex> lock(dstate->mu);
         dstate->memories[reinterpret_cast<uint64_t>(synth_handle)] = std::move(rec);
     }
+    dstate->has_secondary_allocs.store(true, std::memory_order_release);
     *pMemory = synth_handle;
     return VK_SUCCESS;
 }
@@ -3478,23 +3558,18 @@ VKAPI_ATTR void VKAPI_CALL vkpool_FreeMemory(
         }
     }
 
-    const bool has_secondaries = dstate->member_count > 1;
     if (!rec || rec->owner_device == 0) {
         dstate->next.FreeMemory(device, rec ? rec->real_memory : memory, pAllocator);
-        if (rec && dstate->planner && has_secondaries) {
-            if (rec->is_host_overflow) {
-                dstate->planner->release(-1, static_cast<size_t>(rec->size));
-            } else if (rec->is_device_local) {
-                dstate->planner->release(0, static_cast<size_t>(rec->size));
-            }
+        if (rec && dstate->planner && rec->planner_device >= -1) {
+            dstate->planner->release(rec->planner_device, static_cast<size_t>(rec->size));
         }
         return;
     }
 
     auto& sec = dstate->secondary_mgr->device(rec->owner_device);
     vkFreeMemory(sec.device, rec->real_memory, nullptr);
-    if (dstate->planner) {
-        dstate->planner->release(static_cast<int32_t>(rec->owner_device), static_cast<size_t>(rec->size));
+    if (dstate->planner && rec->planner_device >= -1) {
+        dstate->planner->release(rec->planner_device, static_cast<size_t>(rec->size));
     }
 }
 
@@ -3624,6 +3699,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_CreateBuffer(
         PooledBufferRecord brec{};
         brec.create_info = patched;
         brec.create_info.pNext = nullptr;
+        brec.create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        brec.create_info.queueFamilyIndexCount = 0;
         brec.create_info.pQueueFamilyIndices = nullptr;
         brec.owner_device = 0;
         brec.latest_valid_device = 0;
@@ -4268,9 +4345,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_BeginCommandBuffer(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return VK_ERROR_INITIALIZATION_FAILED;
-    {
+    if (dstate->has_secondary_allocs.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(dstate->cmd_mu);
-        dstate->cmd_buffers[commandBuffer] = CommandBufferState{};
+        auto& cb = dstate->cmd_buffers[commandBuffer];
+        cb = CommandBufferState{};
+        cb.ops.reserve(64);
     }
     return dstate->next.BeginCommandBuffer(commandBuffer, pBeginInfo);
 }
@@ -4281,7 +4360,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_ResetCommandBuffer(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return VK_ERROR_INITIALIZATION_FAILED;
-    {
+    if (dstate->has_secondary_allocs.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(dstate->cmd_mu);
         dstate->cmd_buffers.erase(commandBuffer);
     }
@@ -4320,6 +4399,14 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdPushDescriptorSetKHR(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return;
+    if (!dstate->has_secondary_allocs.load(std::memory_order_acquire)) {
+        if (dstate->next.CmdPushDescriptorSetKHR) {
+            dstate->next.CmdPushDescriptorSetKHR(
+                commandBuffer, pipelineBindPoint, layout, set, descriptorWriteCount, pDescriptorWrites
+            );
+        }
+        return;
+    }
     bool touches_secondary = false;
     std::vector<std::pair<uint32_t, DescriptorBindingInfo>> updates;
     if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE && pDescriptorWrites) {
@@ -4371,6 +4458,10 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdBindPipeline(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return;
+    if (!dstate->has_secondary_allocs.load(std::memory_order_acquire)) {
+        dstate->next.CmdBindPipeline(commandBuffer, pipelineBindPoint, pipeline);
+        return;
+    }
     bool forward = true;
     {
         std::lock_guard<std::mutex> lock(dstate->cmd_mu);
@@ -4395,6 +4486,13 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdBindDescriptorSets(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return;
+    if (!dstate->has_secondary_allocs.load(std::memory_order_acquire)) {
+        dstate->next.CmdBindDescriptorSets(
+            commandBuffer, pipelineBindPoint, layout, firstSet, descriptorSetCount,
+            pDescriptorSets, dynamicOffsetCount, pDynamicOffsets
+        );
+        return;
+    }
 
     bool touches_secondary = false;
     if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
@@ -4449,6 +4547,10 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdPushConstants(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return;
+    if (!dstate->has_secondary_allocs.load(std::memory_order_acquire)) {
+        dstate->next.CmdPushConstants(commandBuffer, layout, stageFlags, offset, size, pValues);
+        return;
+    }
     bool forward = true;
     {
         std::lock_guard<std::mutex> lock(dstate->cmd_mu);
@@ -4660,6 +4762,10 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdFillBuffer(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return;
+    if (!dstate->has_secondary_allocs.load(std::memory_order_acquire)) {
+        if (dstate->next.CmdFillBuffer) dstate->next.CmdFillBuffer(commandBuffer, dstBuffer, dstOffset, size, data);
+        return;
+    }
     bool touches_secondary = false;
     {
         std::shared_lock<std::shared_mutex> dlock(dstate->mu);
@@ -4697,6 +4803,12 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdUpdateBuffer(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return;
+    if (!dstate->has_secondary_allocs.load(std::memory_order_acquire)) {
+        if (dstate->next.CmdUpdateBuffer) {
+            dstate->next.CmdUpdateBuffer(commandBuffer, dstBuffer, dstOffset, dataSize, pData);
+        }
+        return;
+    }
     bool touches_secondary = false;
     {
         std::shared_lock<std::shared_mutex> dlock(dstate->mu);
@@ -4734,6 +4846,10 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdDispatchIndirect(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return;
+    if (!dstate->has_secondary_allocs.load(std::memory_order_acquire)) {
+        if (dstate->next.CmdDispatchIndirect) dstate->next.CmdDispatchIndirect(commandBuffer, buffer, offset);
+        return;
+    }
     bool touches_secondary = false;
     {
         std::shared_lock<std::shared_mutex> dlock(dstate->mu);
@@ -4779,6 +4895,17 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdPipelineBarrier(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return;
+    if (!dstate->has_secondary_allocs.load(std::memory_order_acquire)) {
+        if (dstate->next.CmdPipelineBarrier) {
+            dstate->next.CmdPipelineBarrier(
+                commandBuffer, srcStageMask, dstStageMask, dependencyFlags,
+                memoryBarrierCount, pMemoryBarriers,
+                bufferMemoryBarrierCount, pBufferMemoryBarriers,
+                imageMemoryBarrierCount, pImageMemoryBarriers
+            );
+        }
+        return;
+    }
     bool forward = true;
     {
         std::lock_guard<std::mutex> clock(dstate->cmd_mu);
@@ -4804,6 +4931,12 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdPipelineBarrier2(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return;
+    if (!dstate->has_secondary_allocs.load(std::memory_order_acquire)) {
+        if (dstate->next.CmdPipelineBarrier2) {
+            dstate->next.CmdPipelineBarrier2(commandBuffer, pDependencyInfo);
+        }
+        return;
+    }
     bool forward = true;
     {
         std::lock_guard<std::mutex> clock(dstate->cmd_mu);
@@ -4825,6 +4958,10 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdSetEvent(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return;
+    if (!dstate->has_secondary_allocs.load(std::memory_order_acquire)) {
+        if (dstate->next.CmdSetEvent) dstate->next.CmdSetEvent(commandBuffer, event, stageMask);
+        return;
+    }
     bool forward = true;
     {
         std::lock_guard<std::mutex> clock(dstate->cmd_mu);
@@ -4846,6 +4983,10 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdResetEvent(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return;
+    if (!dstate->has_secondary_allocs.load(std::memory_order_acquire)) {
+        if (dstate->next.CmdResetEvent) dstate->next.CmdResetEvent(commandBuffer, event, stageMask);
+        return;
+    }
     bool forward = true;
     {
         std::lock_guard<std::mutex> clock(dstate->cmd_mu);
@@ -4875,6 +5016,17 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdWaitEvents(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return;
+    if (!dstate->has_secondary_allocs.load(std::memory_order_acquire)) {
+        if (dstate->next.CmdWaitEvents) {
+            dstate->next.CmdWaitEvents(
+                commandBuffer, eventCount, pEvents, srcStageMask, dstStageMask,
+                memoryBarrierCount, pMemoryBarriers,
+                bufferMemoryBarrierCount, pBufferMemoryBarriers,
+                imageMemoryBarrierCount, pImageMemoryBarriers
+            );
+        }
+        return;
+    }
     bool forward = true;
     {
         std::lock_guard<std::mutex> clock(dstate->cmd_mu);
@@ -4902,6 +5054,12 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdWaitEvents2(
 ) {
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return;
+    if (!dstate->has_secondary_allocs.load(std::memory_order_acquire)) {
+        if (dstate->next.CmdWaitEvents2) {
+            dstate->next.CmdWaitEvents2(commandBuffer, eventCount, pEvents, pDependencyInfos);
+        }
+        return;
+    }
     bool forward = true;
     {
         std::lock_guard<std::mutex> clock(dstate->cmd_mu);
@@ -4925,6 +5083,10 @@ VKAPI_ATTR void VKAPI_CALL vkpool_CmdDispatch(
     DeviceState* dstate = get_device_state(commandBuffer);
     if (!dstate) return;
     dstate->total_dispatches.fetch_add(1, std::memory_order_relaxed);
+    if (!dstate->has_secondary_allocs.load(std::memory_order_acquire)) {
+        dstate->next.CmdDispatch(commandBuffer, groupCountX, groupCountY, groupCountZ);
+        return;
+    }
     bool forward = true;
     {
         std::lock_guard<std::mutex> lock(dstate->cmd_mu);
@@ -5368,6 +5530,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_QueueSubmit(
     if (!dstate) return VK_ERROR_INITIALIZATION_FAILED;
     write_pid_telemetry(dstate, false);
 
+    if (!dstate->has_secondary_allocs.load(std::memory_order_acquire)) {
+        return dstate->next.QueueSubmit(queue, submitCount, pSubmits, fence);
+    }
+
     bool any_cross_gpu = false;
     {
         std::lock_guard<std::mutex> lock(dstate->cmd_mu);
@@ -5400,9 +5566,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_QueueSubmit(
                 }
                 ext = ext->pNext;
             }
+            VkTimelineSemaphoreSubmitInfo wait_ts{};
             VkSubmitInfo wait_si{};
             wait_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-            wait_si.pNext = ts_info;
+            if (ts_info) {
+                wait_ts.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+                wait_ts.waitSemaphoreValueCount = ts_info->waitSemaphoreValueCount;
+                wait_ts.pWaitSemaphoreValues = ts_info->pWaitSemaphoreValues;
+                wait_si.pNext = &wait_ts;
+            }
             wait_si.waitSemaphoreCount = sub.waitSemaphoreCount;
             wait_si.pWaitSemaphores = sub.pWaitSemaphores;
             wait_si.pWaitDstStageMask = sub.pWaitDstStageMask;
@@ -5428,9 +5600,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_QueueSubmit(
                 }
                 ext = ext->pNext;
             }
+            VkTimelineSemaphoreSubmitInfo sig_ts{};
             VkSubmitInfo sig_si{};
             sig_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-            sig_si.pNext = ts_info;
+            if (ts_info) {
+                sig_ts.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+                sig_ts.signalSemaphoreValueCount = ts_info->signalSemaphoreValueCount;
+                sig_ts.pSignalSemaphoreValues = ts_info->pSignalSemaphoreValues;
+                sig_si.pNext = &sig_ts;
+            }
             sig_si.signalSemaphoreCount = sub.signalSemaphoreCount;
             sig_si.pSignalSemaphores = sub.pSignalSemaphores;
             const VkFence use_fence = (s + 1 == submitCount) ? fence : VK_NULL_HANDLE;
@@ -5468,6 +5646,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkpool_QueueSubmit2(
     DeviceState* dstate = get_device_state(queue);
     if (!dstate) return VK_ERROR_INITIALIZATION_FAILED;
     write_pid_telemetry(dstate, false);
+
+    if (!dstate->has_secondary_allocs.load(std::memory_order_acquire) && dstate->next.QueueSubmit2) {
+        return dstate->next.QueueSubmit2(queue, submitCount, pSubmits, fence);
+    }
 
     bool any_cross_gpu = false;
     {

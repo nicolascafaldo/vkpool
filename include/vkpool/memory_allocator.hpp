@@ -42,6 +42,9 @@ public:
     int32_t plan_and_reserve(size_t size_bytes, vkpool_buffer_hint_t hint);
 
     /** Release previously reserved bytes when a buffer is freed. */
+    /** Explicitly reserve bytes on a specific device (>=0) or host overflow (-1). */
+    void reserve_device(int32_t device_index, size_t size_bytes);
+
     void release(int32_t device_index, size_t size_bytes);
 
     uint64_t used_vram(uint32_t device_index) const;

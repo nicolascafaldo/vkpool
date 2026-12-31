@@ -59,6 +59,9 @@ public:
 
     PrefetcherStats stats() const;
 
+    /** Stop worker thread and release cached VRAM buffers prior to vkpool_destroy(). */
+    void shutdown();
+
 private:
     struct AlignedFree {
         void operator()(uint8_t* p) const { std::free(p); }

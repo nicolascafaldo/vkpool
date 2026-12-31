@@ -11,6 +11,10 @@ TieredPrefetcher::TieredPrefetcher(vkpool_context_t ctx, size_t vram_cache_budge
 }
 
 TieredPrefetcher::~TieredPrefetcher() {
+    shutdown();
+}
+
+void TieredPrefetcher::shutdown() {
     {
         std::lock_guard<std::mutex> lock(mu_);
         stop_worker_ = true;
@@ -27,6 +31,7 @@ TieredPrefetcher::~TieredPrefetcher() {
     }
     experts_.clear();
     lru_order_.clear();
+    ctx_ = nullptr;
 }
 
 vkpool_result_t TieredPrefetcher::register_expert(

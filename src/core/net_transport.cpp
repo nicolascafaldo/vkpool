@@ -159,6 +159,20 @@ void NetPoolServer::stop() {
     if (accept_thread_.joinable()) {
         accept_thread_.join();
     }
+    {
+        std::lock_guard<std::mutex> lock(client_mu_);
+        for (int fd : client_fds_) {
+            shutdown(fd, SHUT_RDWR);
+        }
+    }
+    std::vector<std::thread> to_join;
+    {
+        std::lock_guard<std::mutex> lock(client_mu_);
+        to_join.swap(client_threads_);
+    }
+    for (auto& t : to_join) {
+        if (t.joinable()) t.join();
+    }
 }
 
 void NetPoolServer::accept_loop() {
@@ -168,7 +182,9 @@ void NetPoolServer::accept_loop() {
         int cfd = accept(listen_fd_, reinterpret_cast<sockaddr*>(&cli), &len);
         if (cfd < 0) break;
         tune_socket(cfd);
-        std::thread([this, cfd]() { handle_client(cfd); }).detach();
+        std::lock_guard<std::mutex> lock(client_mu_);
+        client_fds_.insert(cfd);
+        client_threads_.emplace_back([this, cfd]() { handle_client(cfd); });
     }
 }
 
@@ -219,11 +235,13 @@ void NetPoolServer::handle_client(int client_fd) {
             constexpr uint64_t kMaxDownloadBytes = 512ULL * 1024ULL * 1024ULL;
             if (read_pod(req, off, &id) && read_pod(req, off, &src_off) && read_pod(req, off, &sz) &&
                 sz <= kMaxDownloadBytes) {
-                std::vector<uint8_t> tmp(static_cast<size_t>(sz));
-                rc = vkpool_buffer_download(ctx_, id, tmp.data(), static_cast<size_t>(sz), static_cast<size_t>(src_off));
-                append_pod(resp, rc);
-                if (rc == VKPOOL_OK) {
-                    resp.insert(resp.end(), tmp.begin(), tmp.end());
+                resp.resize(sizeof(rc) + static_cast<size_t>(sz));
+                rc = vkpool_buffer_download(
+                    ctx_, id, resp.data() + sizeof(rc), static_cast<size_t>(sz), static_cast<size_t>(src_off)
+                );
+                std::memcpy(resp.data(), &rc, sizeof(rc));
+                if (rc != VKPOOL_OK) {
+                    resp.resize(sizeof(rc));
                 }
             } else {
                 append_pod(resp, rc);
@@ -251,11 +269,12 @@ void NetPoolServer::handle_client(int client_fd) {
                     }
                     std::string ep(reinterpret_cast<const char*>(req.data() + off), ep_len);
                     off += ep_len;
-                    const auto* spirv_ptr = reinterpret_cast<const uint32_t*>(req.data() + off);
+                    std::vector<uint32_t> spirv_aligned(spirv_bytes / sizeof(uint32_t));
+                    std::memcpy(spirv_aligned.data(), req.data() + off, spirv_bytes);
                     off += spirv_bytes;
                     const void* push_ptr = push_bytes > 0 ? (req.data() + off) : nullptr;
                     rc = vkpool_dispatch_spirv(
-                        ctx_, spirv_ptr, spirv_bytes, ep.c_str(),
+                        ctx_, spirv_aligned.data(), spirv_bytes, ep.c_str(),
                         ids.data(), written.data(), buf_count,
                         push_ptr, push_bytes, gx, gy, gz
                     );
@@ -266,6 +285,10 @@ void NetPoolServer::handle_client(int client_fd) {
         } else {
             break;
         }
+    }
+    {
+        std::lock_guard<std::mutex> lock(client_mu_);
+        client_fds_.erase(client_fd);
     }
     close(client_fd);
 }

@@ -138,6 +138,16 @@ int32_t PlacementPlanner::plan_and_reserve(size_t size_bytes, vkpool_buffer_hint
     return -2;
 }
 
+void PlacementPlanner::reserve_device(int32_t device_index, size_t size_bytes) {
+    if (size_bytes == 0) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (device_index >= 0 && static_cast<uint32_t>(device_index) < budgets_.size()) {
+        budgets_[static_cast<uint32_t>(device_index)].used_vram_bytes += size_bytes;
+    } else if (device_index == -1) {
+        host_overflow_used_ += size_bytes;
+    }
+}
+
 void PlacementPlanner::release(int32_t device_index, size_t size_bytes) {
     std::lock_guard<std::mutex> lock(mu_);
     if (device_index >= 0 && static_cast<uint32_t>(device_index) < budgets_.size()) {

@@ -139,6 +139,7 @@ void test_tensor_parallel_all_reduce() {
     tp.free_sharded(&y_sh);
     tp.free_sharded(&x_sh);
     tp.free_sharded(&w_sh);
+    tp.shutdown();
     xfer.shutdown();
     dm.shutdown();
 

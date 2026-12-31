@@ -77,6 +77,13 @@ VkResult TransferEngine::create_staging_ring(
         chunk_bytes_ = effective_chunk;
     }
 
+    VkCommandPoolCreateInfo cpci{};
+    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    cpci.queueFamilyIndex = dev.transfer_queue_family;
+    VkResult pool_res = vkCreateCommandPool(dev.device, &cpci, nullptr, &ring.cmd_pool);
+    if (pool_res != VK_SUCCESS) return pool_res;
+
     for (uint32_t s = 0; s < ring_depth_; ++s) {
         auto& slot = ring.slots[s];
 
@@ -131,14 +138,11 @@ VkResult TransferEngine::create_staging_ring(
 
         VkCommandBufferAllocateInfo cbai{};
         cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        cbai.commandPool = dev.transfer_cmd_pool;
+        cbai.commandPool = ring.cmd_pool;
         cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cbai.commandBufferCount = 1;
 
-        {
-            std::lock_guard<std::mutex> lock(*dev.transfer_mutex);
-            res = vkAllocateCommandBuffers(dev.device, &cbai, &slot.cmd);
-        }
+        res = vkAllocateCommandBuffers(dev.device, &cbai, &slot.cmd);
         if (res != VK_SUCCESS) return res;
 
         VkFenceCreateInfo fci{};
@@ -187,12 +191,16 @@ void TransferEngine::shutdown() {
             vkDeviceWaitIdle(dev.device);
             for (auto& slot : ring.slots) {
                 if (slot.fence != VK_NULL_HANDLE) vkDestroyFence(dev.device, slot.fence, nullptr);
-                if (slot.cmd != VK_NULL_HANDLE) {
-                    vkFreeCommandBuffers(dev.device, dev.transfer_cmd_pool, 1, &slot.cmd);
+                if (slot.cmd != VK_NULL_HANDLE && ring.cmd_pool != VK_NULL_HANDLE) {
+                    vkFreeCommandBuffers(dev.device, ring.cmd_pool, 1, &slot.cmd);
                 }
                 if (slot.mapped) vkUnmapMemory(dev.device, slot.memory);
                 if (slot.buffer != VK_NULL_HANDLE) vkDestroyBuffer(dev.device, slot.buffer, nullptr);
                 if (slot.memory != VK_NULL_HANDLE) vkFreeMemory(dev.device, slot.memory, nullptr);
+            }
+            if (ring.cmd_pool != VK_NULL_HANDLE) {
+                vkDestroyCommandPool(dev.device, ring.cmd_pool, nullptr);
+                ring.cmd_pool = VK_NULL_HANDLE;
             }
         }
         rvec.clear();

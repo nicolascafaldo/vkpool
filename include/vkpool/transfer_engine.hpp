@@ -103,6 +103,7 @@ private:
 
     struct DeviceStagingRing {
         uint32_t device_index = 0;
+        VkCommandPool cmd_pool = VK_NULL_HANDLE;
         std::vector<StagingSlot> slots;
         std::unique_ptr<std::mutex> mutex;
         uint32_t cursor = 0;

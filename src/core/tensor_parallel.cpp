@@ -96,14 +96,21 @@ TensorParallelEngine::TensorParallelEngine(DeviceManager* devices, TransferEngin
                 if (vkAllocateMemory(dev.device, &mai, nullptr, &slot.reduce_mem) == VK_SUCCESS &&
                     vkBindBufferMemory(dev.device, slot.reduce_buf, slot.reduce_mem, 0) == VK_SUCCESS &&
                     vkMapMemory(dev.device, slot.reduce_mem, 0, kFastReduceBytes, 0, &slot.reduce_mapped) == VK_SUCCESS) {
-                    VkCommandBufferAllocateInfo rcbai{};
-                    rcbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-                    rcbai.commandPool = dev.transfer_cmd_pool;
-                    rcbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-                    rcbai.commandBufferCount = 1;
-                    {
-                        std::lock_guard<std::mutex> tl(*dev.transfer_mutex);
-                        (void)vkAllocateCommandBuffers(dev.device, &rcbai, &slot.reduce_cmd);
+                    VkCommandPoolCreateInfo rcpci{};
+                    rcpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+                    rcpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+                    rcpci.queueFamilyIndex = dev.transfer_queue_family;
+                    if (vkCreateCommandPool(dev.device, &rcpci, nullptr, &slot.reduce_cmd_pool) == VK_SUCCESS) {
+                        VkCommandBufferAllocateInfo rcbai{};
+                        rcbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+                        rcbai.commandPool = slot.reduce_cmd_pool;
+                        rcbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                        rcbai.commandBufferCount = 2;
+                        VkCommandBuffer cmds[2]{};
+                        if (vkAllocateCommandBuffers(dev.device, &rcbai, cmds) == VK_SUCCESS) {
+                            slot.reduce_dl_cmd = cmds[0];
+                            slot.reduce_ul_cmd = cmds[1];
+                        }
                     }
                     (void)vkCreateFence(dev.device, &fci, nullptr, &slot.reduce_fence);
                 }
@@ -144,6 +151,10 @@ TensorParallelEngine::TensorParallelEngine(DeviceManager* devices, TransferEngin
 }
 
 TensorParallelEngine::~TensorParallelEngine() {
+    shutdown();
+}
+
+void TensorParallelEngine::shutdown() {
     stop_workers_.store(true, std::memory_order_release);
     task_gen_.fetch_add(1, std::memory_order_acq_rel);
     task_gen_.notify_all();
@@ -174,8 +185,11 @@ TensorParallelEngine::~TensorParallelEngine() {
             auto& slot = exec_slots_[i];
             if (dev.device == VK_NULL_HANDLE) continue;
             if (slot.reduce_fence != VK_NULL_HANDLE) vkDestroyFence(dev.device, slot.reduce_fence, nullptr);
-            if (slot.reduce_cmd != VK_NULL_HANDLE) {
-                vkFreeCommandBuffers(dev.device, dev.transfer_cmd_pool, 1, &slot.reduce_cmd);
+            if (slot.reduce_cmd_pool != VK_NULL_HANDLE) {
+                vkDestroyCommandPool(dev.device, slot.reduce_cmd_pool, nullptr);
+                slot.reduce_cmd_pool = VK_NULL_HANDLE;
+                slot.reduce_dl_cmd = VK_NULL_HANDLE;
+                slot.reduce_ul_cmd = VK_NULL_HANDLE;
             }
             if (slot.reduce_mapped) vkUnmapMemory(dev.device, slot.reduce_mem);
             if (slot.reduce_buf != VK_NULL_HANDLE) vkDestroyBuffer(dev.device, slot.reduce_buf, nullptr);
@@ -187,6 +201,7 @@ TensorParallelEngine::~TensorParallelEngine() {
             }
             if (slot.dpool != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev.device, slot.dpool, nullptr);
         }
+        devices_ = nullptr;
     }
     exec_slots_.clear();
 }
@@ -370,6 +385,16 @@ void TensorParallelEngine::free_sharded(ShardedTensor* tensor) {
         VkDevice dev = devices_->device(d).device;
         if (dev == VK_NULL_HANDLE) continue;
         if (i < tensor->buffers.size() && tensor->buffers[i] != VK_NULL_HANDLE) {
+            if (d < exec_slots_.size()) {
+                if (exec_slots_[d].cached_dl_buf == tensor->buffers[i]) {
+                    exec_slots_[d].cached_dl_buf = VK_NULL_HANDLE;
+                    exec_slots_[d].cached_dl_bytes = 0;
+                }
+                if (exec_slots_[d].cached_ul_buf == tensor->buffers[i]) {
+                    exec_slots_[d].cached_ul_buf = VK_NULL_HANDLE;
+                    exec_slots_[d].cached_ul_bytes = 0;
+                }
+            }
             vkDestroyBuffer(dev, tensor->buffers[i], nullptr);
         }
         if (i < tensor->memories.size() && tensor->memories[i] != VK_NULL_HANDLE) {
@@ -386,8 +411,24 @@ vkpool_result_t TensorParallelEngine::upload_shards(
     if (!transfer_ || per_shard_src.size() != tensor.buffers.size()) {
         return VKPOOL_ERR_INVALID_ARG;
     }
-    for (size_t i = 0; i < tensor.buffers.size(); ++i) {
+    const size_t n = tensor.buffers.size();
+    for (size_t i = 0; i < n; ++i) {
         if (!per_shard_src[i]) return VKPOOL_ERR_INVALID_ARG;
+    }
+    if (n > 1 && n <= workers_.size()) {
+        std::vector<VkResult> res(n, VK_SUCCESS);
+        run_parallel_on_workers([&](uint32_t i) {
+            if (i >= n) return;
+            res[i] = transfer_->upload_to_buffer(
+                tensor.device_indices[i], tensor.buffers[i], 0, per_shard_src[i], tensor.shard_bytes
+            );
+        });
+        for (VkResult r : res) {
+            if (r != VK_SUCCESS) return VKPOOL_ERR_VULKAN;
+        }
+        return VKPOOL_OK;
+    }
+    for (size_t i = 0; i < n; ++i) {
         VkResult r = transfer_->upload_to_buffer(
             tensor.device_indices[i], tensor.buffers[i], 0, per_shard_src[i], tensor.shard_bytes
         );
@@ -402,7 +443,21 @@ vkpool_result_t TensorParallelEngine::broadcast_to_shards(
     size_t bytes
 ) {
     if (!transfer_ || !src_host || bytes > tensor.shard_bytes) return VKPOOL_ERR_INVALID_ARG;
-    for (size_t i = 0; i < tensor.buffers.size(); ++i) {
+    const size_t n = tensor.buffers.size();
+    if (n > 1 && n <= workers_.size()) {
+        std::vector<VkResult> res(n, VK_SUCCESS);
+        run_parallel_on_workers([&](uint32_t i) {
+            if (i >= n) return;
+            res[i] = transfer_->upload_to_buffer(
+                tensor.device_indices[i], tensor.buffers[i], 0, src_host, bytes
+            );
+        });
+        for (VkResult r : res) {
+            if (r != VK_SUCCESS) return VKPOOL_ERR_VULKAN;
+        }
+        return VKPOOL_OK;
+    }
+    for (size_t i = 0; i < n; ++i) {
         VkResult r = transfer_->upload_to_buffer(
             tensor.device_indices[i], tensor.buffers[i], 0, src_host, bytes
         );
@@ -551,7 +606,9 @@ vkpool_result_t TensorParallelEngine::all_reduce_f32(
         for (size_t i = 0; i < n; ++i) {
             const uint32_t d = tensor.device_indices[i];
             if (d >= exec_slots_.size() || !exec_slots_[d].reduce_mapped ||
-                exec_slots_[d].reduce_cmd == VK_NULL_HANDLE || exec_slots_[d].reduce_fence == VK_NULL_HANDLE) {
+                exec_slots_[d].reduce_dl_cmd == VK_NULL_HANDLE ||
+                exec_slots_[d].reduce_ul_cmd == VK_NULL_HANDLE ||
+                exec_slots_[d].reduce_fence == VK_NULL_HANDLE) {
                 use_fast = false;
                 break;
             }
@@ -563,27 +620,30 @@ vkpool_result_t TensorParallelEngine::all_reduce_f32(
         std::vector<VkResult> heap_fast;
         VkResult* res_arr = (n <= 16) ? fast_res : (heap_fast.assign(n, VK_SUCCESS), heap_fast.data());
 
-        // 1. Parallel GPU -> persistently mapped host-cached buffer copy
+        // 1. Parallel GPU -> persistently mapped host-cached buffer copy (cached CB avoids re-recording)
         run_parallel_on_workers([&](uint32_t i) {
             if (i >= n) return;
             const uint32_t d = tensor.device_indices[i];
             auto& dev = devices_->device(d);
             auto& slot = exec_slots_[d];
 
-            VkCommandBufferBeginInfo bi{};
-            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            vkResetCommandBuffer(slot.reduce_cmd, 0);
-            vkBeginCommandBuffer(slot.reduce_cmd, &bi);
-            VkBufferCopy reg{ 0, 0, bytes };
-            vkCmdCopyBuffer(slot.reduce_cmd, tensor.buffers[i], slot.reduce_buf, 1, &reg);
-            vkEndCommandBuffer(slot.reduce_cmd);
+            if (slot.cached_dl_buf != tensor.buffers[i] || slot.cached_dl_bytes != bytes) {
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                vkResetCommandBuffer(slot.reduce_dl_cmd, 0);
+                vkBeginCommandBuffer(slot.reduce_dl_cmd, &bi);
+                VkBufferCopy reg{ 0, 0, bytes };
+                vkCmdCopyBuffer(slot.reduce_dl_cmd, tensor.buffers[i], slot.reduce_buf, 1, &reg);
+                vkEndCommandBuffer(slot.reduce_dl_cmd);
+                slot.cached_dl_buf = tensor.buffers[i];
+                slot.cached_dl_bytes = bytes;
+            }
 
             vkResetFences(dev.device, 1, &slot.reduce_fence);
             VkSubmitInfo si{};
             si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             si.commandBufferCount = 1;
-            si.pCommandBuffers = &slot.reduce_cmd;
+            si.pCommandBuffers = &slot.reduce_dl_cmd;
             VkResult r = VK_SUCCESS;
             {
                 std::lock_guard<std::mutex> ql(*dev.transfer_mutex);
@@ -600,49 +660,78 @@ vkpool_result_t TensorParallelEngine::all_reduce_f32(
 
         // 2. Reduce in-place directly into slot 0's mapped buffer (zero intermediate memcpy!)
         float* __restrict__ dst = static_cast<float*>(exec_slots_[tensor.device_indices[0]].reduce_mapped);
-        for (size_t s = 1; s < n; ++s) {
-            const float* __restrict__ src = static_cast<const float*>(exec_slots_[tensor.device_indices[s]].reduce_mapped);
-            if (op == AllReduceOp::Max) {
-                for (size_t k = 0; k < float_count; ++k) {
-                    dst[k] = std::max(dst[k], src[k]);
-                }
-            } else {
-                for (size_t k = 0; k < float_count; ++k) {
-                    dst[k] += src[k];
-                }
-            }
-        }
-        if (op == AllReduceOp::Mean && n > 1) {
-            const float inv = 1.0f / static_cast<float>(n);
+        if (n == 2 && op == AllReduceOp::Mean) {
+            const float* __restrict__ src = static_cast<const float*>(exec_slots_[tensor.device_indices[1]].reduce_mapped);
+            float* __restrict__ dst1 = static_cast<float*>(exec_slots_[tensor.device_indices[1]].reduce_mapped);
             for (size_t k = 0; k < float_count; ++k) {
-                dst[k] *= inv;
+                const float v = (dst[k] + src[k]) * 0.5f;
+                dst[k] = v;
+                dst1[k] = v;
             }
-        }
-        for (size_t s = 1; s < n; ++s) {
-            std::memcpy(exec_slots_[tensor.device_indices[s]].reduce_mapped, dst, bytes);
+        } else if (n == 2 && op == AllReduceOp::Sum) {
+            const float* __restrict__ src = static_cast<const float*>(exec_slots_[tensor.device_indices[1]].reduce_mapped);
+            float* __restrict__ dst1 = static_cast<float*>(exec_slots_[tensor.device_indices[1]].reduce_mapped);
+            for (size_t k = 0; k < float_count; ++k) {
+                const float v = dst[k] + src[k];
+                dst[k] = v;
+                dst1[k] = v;
+            }
+        } else if (n == 2 && op == AllReduceOp::Max) {
+            const float* __restrict__ src = static_cast<const float*>(exec_slots_[tensor.device_indices[1]].reduce_mapped);
+            float* __restrict__ dst1 = static_cast<float*>(exec_slots_[tensor.device_indices[1]].reduce_mapped);
+            for (size_t k = 0; k < float_count; ++k) {
+                const float v = std::max(dst[k], src[k]);
+                dst[k] = v;
+                dst1[k] = v;
+            }
+        } else {
+            for (size_t s = 1; s < n; ++s) {
+                const float* __restrict__ src = static_cast<const float*>(exec_slots_[tensor.device_indices[s]].reduce_mapped);
+                if (op == AllReduceOp::Max) {
+                    for (size_t k = 0; k < float_count; ++k) {
+                        dst[k] = std::max(dst[k], src[k]);
+                    }
+                } else {
+                    for (size_t k = 0; k < float_count; ++k) {
+                        dst[k] += src[k];
+                    }
+                }
+            }
+            if (op == AllReduceOp::Mean && n > 1) {
+                const float inv = 1.0f / static_cast<float>(n);
+                for (size_t k = 0; k < float_count; ++k) {
+                    dst[k] *= inv;
+                }
+            }
+            for (size_t s = 1; s < n; ++s) {
+                std::memcpy(exec_slots_[tensor.device_indices[s]].reduce_mapped, dst, bytes);
+            }
         }
 
-        // 3. Parallel persistently mapped buffer -> GPU shard copy
+        // 3. Parallel persistently mapped buffer -> GPU shard copy (cached CB avoids re-recording)
         run_parallel_on_workers([&](uint32_t i) {
             if (i >= n) return;
             const uint32_t d = tensor.device_indices[i];
             auto& dev = devices_->device(d);
             auto& slot = exec_slots_[d];
 
-            VkCommandBufferBeginInfo bi{};
-            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            vkResetCommandBuffer(slot.reduce_cmd, 0);
-            vkBeginCommandBuffer(slot.reduce_cmd, &bi);
-            VkBufferCopy reg{ 0, 0, bytes };
-            vkCmdCopyBuffer(slot.reduce_cmd, slot.reduce_buf, tensor.buffers[i], 1, &reg);
-            vkEndCommandBuffer(slot.reduce_cmd);
+            if (slot.cached_ul_buf != tensor.buffers[i] || slot.cached_ul_bytes != bytes) {
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                vkResetCommandBuffer(slot.reduce_ul_cmd, 0);
+                vkBeginCommandBuffer(slot.reduce_ul_cmd, &bi);
+                VkBufferCopy reg{ 0, 0, bytes };
+                vkCmdCopyBuffer(slot.reduce_ul_cmd, slot.reduce_buf, tensor.buffers[i], 1, &reg);
+                vkEndCommandBuffer(slot.reduce_ul_cmd);
+                slot.cached_ul_buf = tensor.buffers[i];
+                slot.cached_ul_bytes = bytes;
+            }
 
             vkResetFences(dev.device, 1, &slot.reduce_fence);
             VkSubmitInfo si{};
             si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             si.commandBufferCount = 1;
-            si.pCommandBuffers = &slot.reduce_cmd;
+            si.pCommandBuffers = &slot.reduce_ul_cmd;
             VkResult r = VK_SUCCESS;
             {
                 std::lock_guard<std::mutex> ql(*dev.transfer_mutex);

@@ -96,6 +96,9 @@ public:
         AllReduceOp op = AllReduceOp::Sum
     );
 
+    /** Release all worker threads and Vulkan resources prior to DeviceManager::shutdown(). */
+    void shutdown();
+
 private:
     struct CachedPipeline {
         uint32_t device_idx = 0;
@@ -118,7 +121,13 @@ private:
         VkBuffer reduce_buf = VK_NULL_HANDLE;
         VkDeviceMemory reduce_mem = VK_NULL_HANDLE;
         void* reduce_mapped = nullptr;
-        VkCommandBuffer reduce_cmd = VK_NULL_HANDLE;
+        VkCommandPool reduce_cmd_pool = VK_NULL_HANDLE;
+        VkCommandBuffer reduce_dl_cmd = VK_NULL_HANDLE;
+        VkCommandBuffer reduce_ul_cmd = VK_NULL_HANDLE;
+        VkBuffer cached_dl_buf = VK_NULL_HANDLE;
+        size_t cached_dl_bytes = 0;
+        VkBuffer cached_ul_buf = VK_NULL_HANDLE;
+        size_t cached_ul_bytes = 0;
         VkFence reduce_fence = VK_NULL_HANDLE;
     };
 

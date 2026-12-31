@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <string>
 #include <thread>
+#include <mutex>
+#include <unordered_set>
 #include <vector>
 
 namespace vkpool {
@@ -41,6 +43,9 @@ private:
     uint16_t bound_port_ = 0;
     std::atomic<bool> running_{false};
     std::thread accept_thread_;
+    std::mutex client_mu_;
+    std::unordered_set<int> client_fds_;
+    std::vector<std::thread> client_threads_;
 };
 
 class NetPoolClient {

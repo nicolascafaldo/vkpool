@@ -99,6 +99,7 @@ int main() {
     VKPOOL_CHECK(stats.cache_hits >= 2);
     VKPOOL_CHECK(stats.evictions >= 2);
 
+    prefetcher.shutdown();
     vkpool_buffer_free(ctx, y_buf);
     vkpool_buffer_free(ctx, x_buf);
     vkpool_destroy(ctx);
