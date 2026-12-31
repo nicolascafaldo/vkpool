@@ -1,0 +1,644 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>vkpool — Architecture &amp; Technical Deep-Dive</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #121826;
+      --surface-2: #1a2234;
+      --border: #263148;
+      --text: #e6edf7;
+      --muted: #93a3bd;
+      --accent: #38bdf8;
+      --accent-2: #818cf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --rose: #fb7185;
+      --code-bg: #0d1320;
+      --shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+    }
+    [data-theme="light"] {
+      --bg: #f6f8fc;
+      --surface: #ffffff;
+      --surface-2: #eef2f9;
+      --border: #d5deed;
+      --text: #111827;
+      --muted: #4b5563;
+      --accent: #0284c7;
+      --accent-2: #4f46e5;
+      --green: #059669;
+      --amber: #d97706;
+      --rose: #e11d48;
+      --code-bg: #f1f5f9;
+      --shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      font-size: 15px;
+    }
+    .container { max-width: 1140px; margin: 0 auto; padding: 24px 20px 64px; }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 16px; padding-bottom: 20px; border-bottom: 1px solid var(--border); margin-bottom: 24px;
+    }
+    .brand h1 { margin: 0; font-size: 1.75rem; letter-spacing: -0.02em; }
+    .brand p { margin: 4px 0 0; color: var(--muted); font-size: 0.95rem; }
+    .badge {
+      display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 0.75rem;
+      font-weight: 600; background: var(--surface-2); border: 1px solid var(--border); color: var(--accent);
+      vertical-align: middle; margin-left: 8px;
+    }
+    .btn {
+      background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+      padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 0.85rem; font-weight: 600;
+    }
+    .btn:hover { border-color: var(--accent); }
+    nav.tabs {
+      display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px;
+    }
+    nav.tabs button {
+      background: var(--surface); color: var(--muted); border: 1px solid var(--border);
+      padding: 10px 16px; border-radius: 10px; cursor: pointer; font-weight: 600; font-size: 0.9rem;
+      transition: all 0.15s ease;
+    }
+    nav.tabs button.active {
+      background: var(--accent); color: #04101d; border-color: var(--accent);
+    }
+    [data-theme="light"] nav.tabs button.active { color: #ffffff; }
+    section.panel { display: none; }
+    section.panel.active { display: block; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      padding: 20px 22px; margin-bottom: 20px; box-shadow: var(--shadow);
+    }
+    .card h2 { margin: 0 0 10px; font-size: 1.2rem; }
+    .card h3 { margin: 14px 0 8px; font-size: 1rem; color: var(--accent); }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+    .stat-box {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+    }
+    .stat-box .label { font-size: 0.78rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat-box .val { font-size: 1.15rem; font-weight: 700; margin-top: 4px; }
+    .svg-wrap {
+      width: 100%; overflow-x: auto; background: var(--code-bg); border: 1px solid var(--border);
+      border-radius: 12px; padding: 16px;
+    }
+    svg { display: block; margin: 0 auto; max-width: 100%; height: auto; }
+    svg text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: var(--code-bg); border: 1px solid var(--border); padding: 1px 6px;
+      border-radius: 5px; font-size: 0.85em;
+    }
+    /* Interactive simulator */
+    .sim-controls {
+      display: flex; flex-wrap: wrap; gap: 20px; align-items: center;
+      background: var(--surface-2); padding: 14px 16px; border-radius: 10px; margin-bottom: 14px;
+    }
+    .sim-controls label { display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; color: var(--muted); flex: 1; min-width: 180px; }
+    .sim-controls input[type="range"] { width: 100%; accent-color: var(--accent); }
+    .bar-track {
+      height: 22px; background: var(--code-bg); border: 1px solid var(--border);
+      border-radius: 8px; overflow: hidden; display: flex; margin-top: 6px;
+    }
+    .bar-fill { height: 100%; transition: width 0.2s ease; }
+    /* Tree view */
+    .tree ul { list-style: none; padding-left: 20px; margin: 4px 0; border-left: 1px dashed var(--border); }
+    .tree > ul { padding-left: 0; border-left: none; }
+    .tree-node {
+      display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 7px;
+      cursor: pointer; user-select: none;
+    }
+    .tree-node:hover { background: var(--surface-2); }
+    .tree-node.selected { background: var(--surface-2); outline: 1px solid var(--accent); }
+    .tree-toggle { width: 16px; text-align: center; color: var(--accent); font-weight: 700; font-size: 0.8rem; }
+    .tree-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88rem; font-weight: 600; }
+    .tree-tag { font-size: 0.72rem; padding: 1px 6px; border-radius: 999px; background: var(--code-bg); color: var(--muted); border: 1px solid var(--border); }
+    .collapsed > ul { display: none; }
+    footer {
+      margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--border);
+      color: var(--muted); font-size: 0.85rem; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px;
+    }
+  </style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div class="brand">
+      <h1>vkpool <span class="badge">Architecture &amp; Flow</span></h1>
+      <p>Application-Agnostic Multi-GPU Unified VRAM Pool for Linux Vulkan (MIT License)</p>
+    </div>
+    <button class="btn" id="themeBtn" onclick="toggleTheme()">Toggle Light / Dark</button>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="active" data-tab="overview">1. System Architecture</button>
+    <button data-tab="memory">2. Memory &amp; Placement Tree</button>
+    <button data-tab="dispatch">3. Dispatch &amp; Transfer Flow</button>
+    <button data-tab="tree">4. Codebase &amp; Component Tree</button>
+  </nav>
+
+  <!-- TAB 1: OVERVIEW -->
+  <section id="tab-overview" class="panel active">
+    <div class="card">
+      <h2>How vkpool Presents Multiple GPUs as One Unified Device</h2>
+      <p>
+        <code>vkpool</code> sits cleanly between any unmodified Vulkan application and the Linux Vulkan drivers (such as Mesa/RADV) as a Khronos <strong>implicit Vulkan layer</strong> (<code>VK_LAYER_VKPOOL_unified_vram</code>). When an application enumerates physical devices, <code>vkpool</code> collapses all discrete GPUs into a single virtual <code>VkPhysicalDevice</code> whose primary <code>DEVICE_LOCAL</code> heap reports the summed VRAM of the pool, while lazily instantiating an internal <code>vkpool::DeviceManager</code> to drive secondary GPUs behind the scenes.
+      </p>
+      <div class="grid-3">
+        <div class="stat-box">
+          <div class="label">App Coupling</div>
+          <div class="val" style="color:var(--green)">Zero (100% Agnostic)</div>
+          <div style="font-size:0.82rem;color:var(--muted);margin-top:4px">Configured via denylist/allowlist by executable name. No app patches needed.</div>
+        </div>
+        <div class="stat-box">
+          <div class="label">Single-GPU Fast Path</div>
+          <div class="val" style="color:var(--accent)">Lock-Free Bypass</div>
+          <div style="font-size:0.82rem;color:var(--muted);margin-top:4px">Epoch-validated TLS cache + direct driver forwarding while no secondary allocs exist.</div>
+        </div>
+        <div class="stat-box">
+          <div class="label">Safety Guarantees</div>
+          <div class="val" style="color:var(--amber)">No Forced Overcommit</div>
+          <div style="font-size:0.82rem;color:var(--muted);margin-top:4px">Watermark headroom, thermal scaling, cross-PID budgets, and MemAvailable guard.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>End-to-End Request &amp; Execution Flowchart</h2>
+      <div class="svg-wrap">
+        <svg viewBox="0 0 980 460" width="980" height="460" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+            </marker>
+            <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399" />
+            </marker>
+            <marker id="arr-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24" />
+            </marker>
+          </defs>
+
+          <!-- App -->
+          <rect x="20" y="20" width="220" height="64" rx="10" fill="#1a2234" stroke="#38bdf8" stroke-width="2"/>
+          <text x="130" y="46" fill="#e6edf7" font-size="14" font-weight="700" text-anchor="middle">Unmodified Vulkan App</text>
+          <text x="130" y="66" fill="#93a3bd" font-size="12" text-anchor="middle">LLM runtime / compute / render</text>
+
+          <!-- Loader -->
+          <rect x="290" y="20" width="220" height="64" rx="10" fill="#1a2234" stroke="#818cf8" stroke-width="2"/>
+          <text x="400" y="46" fill="#e6edf7" font-size="14" font-weight="700" text-anchor="middle">Khronos Vulkan Loader</text>
+          <text x="400" y="66" fill="#93a3bd" font-size="12" text-anchor="middle">implicit_layer.d/VkLayer_vkpool.json</text>
+
+          <!-- Config gate -->
+          <rect x="560" y="20" width="210" height="64" rx="10" fill="#1a2234" stroke="#fbbf24" stroke-width="2"/>
+          <text x="665" y="46" fill="#e6edf7" font-size="13" font-weight="700" text-anchor="middle">Config &amp; Bypass Gate</text>
+          <text x="665" y="66" fill="#93a3bd" font-size="12" text-anchor="middle">denylist / allowlist / VKPOOL_DISABLE</text>
+
+          <!-- Bypass -->
+          <rect x="815" y="20" width="145" height="64" rx="10" fill="#121826" stroke="#64748b" stroke-dasharray="5,4" stroke-width="1.5"/>
+          <text x="887" y="46" fill="#cbd5e1" font-size="13" font-weight="700" text-anchor="middle">BYPASS</text>
+          <text x="887" y="66" fill="#93a3bd" font-size="11" text-anchor="middle">Direct to host ICD</text>
+
+          <line x1="240" y1="52" x2="288" y2="52" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+          <line x1="510" y1="52" x2="558" y2="52" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+          <line x1="770" y1="52" x2="813" y2="52" stroke="#fbbf24" stroke-width="1.8" marker-end="url(#arr-a)"/>
+
+          <!-- Layer Box -->
+          <rect x="20" y="130" width="940" height="142" rx="12" fill="#121826" stroke="#38bdf8" stroke-width="1.8"/>
+          <text x="36" y="154" fill="#38bdf8" font-size="13" font-weight="700">VK_LAYER_VKPOOL_unified_vram (libVkLayer_vkpool.so)</text>
+
+          <rect x="38" y="170" width="205" height="84" rx="9" fill="#1a2234" stroke="#34d399" stroke-width="1.5"/>
+          <text x="140" y="194" fill="#e6edf7" font-size="13" font-weight="700" text-anchor="middle">Virtual Device View</text>
+          <text x="140" y="213" fill="#93a3bd" font-size="11" text-anchor="middle">Exposes 1 unified GPU</text>
+          <text x="140" y="230" fill="#93a3bd" font-size="11" text-anchor="middle">Summed VRAM + memory_budget</text>
+          <text x="140" y="246" fill="#34d399" font-size="11" text-anchor="middle">Lock-free TLS dispatch cache</text>
+
+          <rect x="265" y="170" width="215" height="84" rx="9" fill="#1a2234" stroke="#38bdf8" stroke-width="1.5"/>
+          <text x="372" y="194" fill="#e6edf7" font-size="13" font-weight="700" text-anchor="middle">PlacementPlanner</text>
+          <text x="372" y="213" fill="#93a3bd" font-size="11" text-anchor="middle">Sequential Watermark (0.90)</text>
+          <text x="372" y="230" fill="#93a3bd" font-size="11" text-anchor="middle">Thermal + cross-PID budgets</text>
+          <text x="372" y="246" fill="#38bdf8" font-size="11" text-anchor="middle">BDA pinned &amp; accounted on GPU 0</text>
+
+          <rect x="502" y="170" width="215" height="84" rx="9" fill="#1a2234" stroke="#818cf8" stroke-width="1.5"/>
+          <text x="609" y="194" fill="#e6edf7" font-size="13" font-weight="700" text-anchor="middle">DispatchRouter &amp; Replay</text>
+          <text x="609" y="213" fill="#93a3bd" font-size="11" text-anchor="middle">0-lock GPU 0 fast path</text>
+          <text x="609" y="230" fill="#93a3bd" font-size="11" text-anchor="middle">10x weight-gravity routing</text>
+          <text x="609" y="246" fill="#818cf8" font-size="11" text-anchor="middle">Lazy write-back shadow cache</text>
+
+          <rect x="738" y="170" width="204" height="84" rx="9" fill="#1a2234" stroke="#fbbf24" stroke-width="1.5"/>
+          <text x="840" y="194" fill="#e6edf7" font-size="13" font-weight="700" text-anchor="middle">TransferEngine (Core)</text>
+          <text x="840" y="213" fill="#93a3bd" font-size="11" text-anchor="middle">dma-buf P2P fast path</text>
+          <text x="840" y="230" fill="#93a3bd" font-size="11" text-anchor="middle">Pipelined pinned staging rings</text>
+          <text x="840" y="246" fill="#fbbf24" font-size="11" text-anchor="middle">Per-ring VkCommandPool</text>
+
+          <!-- ATTACH arrow -->
+          <line x1="665" y1="84" x2="665" y2="128" stroke="#34d399" stroke-width="2" marker-end="url(#arr-g)"/>
+          <text x="676" y="112" fill="#34d399" font-size="12" font-weight="700">ATTACH</text>
+
+          <!-- Physical Hardware Tier -->
+          <rect x="20" y="324" width="280" height="110" rx="10" fill="#1a2234" stroke="#34d399" stroke-width="2"/>
+          <text x="160" y="352" fill="#34d399" font-size="14" font-weight="700" text-anchor="middle">Physical GPU 0 (Primary)</text>
+          <text x="160" y="374" fill="#e6edf7" font-size="12" text-anchor="middle">Direct app VkDevice &amp; queues</text>
+          <text x="160" y="394" fill="#93a3bd" font-size="11" text-anchor="middle">Layers 0..K + BDA weight buffers</text>
+          <text x="160" y="414" fill="#93a3bd" font-size="11" text-anchor="middle">Filled up to watermark (default 90%)</text>
+
+          <rect x="350" y="324" width="280" height="110" rx="10" fill="#1a2234" stroke="#38bdf8" stroke-width="2"/>
+          <text x="490" y="352" fill="#38bdf8" font-size="14" font-weight="700" text-anchor="middle">Physical GPU 1..N-1 (Secondaries)</text>
+          <text x="490" y="374" fill="#e6edf7" font-size="12" text-anchor="middle">Driven by internal DeviceManager</text>
+          <text x="490" y="394" fill="#93a3bd" font-size="11" text-anchor="middle">Spilled weights + mirrored pipelines</text>
+          <text x="490" y="414" fill="#93a3bd" font-size="11" text-anchor="middle">Internal VkInstance bypasses layer</text>
+
+          <rect x="680" y="324" width="280" height="110" rx="10" fill="#1a2234" stroke="#fbbf24" stroke-width="2"/>
+          <text x="820" y="352" fill="#fbbf24" font-size="14" font-weight="700" text-anchor="middle">Host System RAM (Tier 3)</text>
+          <text x="820" y="374" fill="#e6edf7" font-size="12" text-anchor="middle">Non-DEVICE_LOCAL HOST_VISIBLE</text>
+          <text x="820" y="394" fill="#93a3bd" font-size="11" text-anchor="middle">Avoids small 256 MiB BAR/ReBAR heap</text>
+          <text x="820" y="414" fill="#93a3bd" font-size="11" text-anchor="middle">Guarded by MemAvailable - OS reserve</text>
+
+          <line x1="160" y1="272" x2="160" y2="322" stroke="#34d399" stroke-width="2" marker-end="url(#arr-g)"/>
+          <line x1="490" y1="272" x2="490" y2="322" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+          <line x1="820" y1="272" x2="820" y2="322" stroke="#fbbf24" stroke-width="2" marker-end="url(#arr-a)"/>
+          <!-- P2P arrow between GPU0 and GPU1 -->
+          <line x1="302" y1="380" x2="348" y2="380" stroke="#818cf8" stroke-width="2" marker-end="url(#arr)" marker-start="url(#arr)"/>
+          <text x="325" y="370" fill="#818cf8" font-size="10" font-weight="700" text-anchor="middle">P2P / Ring</text>
+        </svg>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: MEMORY & PLACEMENT TREE -->
+  <section id="tab-memory" class="panel">
+    <div class="card">
+      <h2>vkpool_AllocateMemory Decision Tree</h2>
+      <p>
+        Every <code>vkAllocateMemory</code> call traverses a deterministic decision tree designed to maximize locality, keep <code>bufferDeviceAddress</code> pointers valid on GPU 0, accurately track budgets across processes, and fail cleanly with standard Vulkan OOM errors rather than wedging the GPU or triggering the Linux OOM killer.
+      </p>
+      <div class="svg-wrap">
+        <svg viewBox="0 0 980 510" width="980" height="510" xmlns="http://www.w3.org/2000/svg">
+          <!-- Root -->
+          <rect x="355" y="16" width="270" height="50" rx="10" fill="#1a2234" stroke="#38bdf8" stroke-width="2"/>
+          <text x="490" y="46" fill="#e6edf7" font-size="14" font-weight="700" text-anchor="middle">vkAllocateMemory(size, memType)</text>
+
+          <!-- Level 1: is_device_local -->
+          <line x1="490" y1="66" x2="490" y2="96" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+          <polygon points="490,98 610,132 490,166 370,132" fill="#121826" stroke="#818cf8" stroke-width="2"/>
+          <text x="490" y="136" fill="#e6edf7" font-size="13" font-weight="700" text-anchor="middle">DEVICE_LOCAL?</text>
+
+          <!-- No -> Host Guard -->
+          <line x1="370" y1="132" x2="180" y2="132" stroke="#fbbf24" stroke-width="2"/>
+          <line x1="180" y1="132" x2="180" y2="196" stroke="#fbbf24" stroke-width="2" marker-end="url(#arr-a)"/>
+          <text x="270" y="124" fill="#fbbf24" font-size="12" font-weight="700" text-anchor="middle">No (Host Visible)</text>
+
+          <rect x="45" y="198" width="270" height="72" rx="10" fill="#1a2234" stroke="#fbbf24" stroke-width="1.8"/>
+          <text x="180" y="222" fill="#fbbf24" font-size="13" font-weight="700" text-anchor="middle">Host-RAM OOM Guard</text>
+          <text x="180" y="242" fill="#e6edf7" font-size="11.5" text-anchor="middle">If size &gt;= 64 MiB: check MemAvailable - reserve</text>
+          <text x="180" y="259" fill="#93a3bd" font-size="11" text-anchor="middle">Fits -&gt; GPU 0 driver | Else -&gt; OUT_OF_HOST_MEMORY</text>
+
+          <!-- Yes -> BDA check -->
+          <line x1="610" y1="132" x2="740" y2="132" stroke="#34d399" stroke-width="2"/>
+          <line x1="740" y1="132" x2="740" y2="186" stroke="#34d399" stroke-width="2" marker-end="url(#arr-g)"/>
+          <text x="675" y="124" fill="#34d399" font-size="12" font-weight="700" text-anchor="middle">Yes (VRAM)</text>
+
+          <polygon points="740,188 875,224 740,260 605,224" fill="#121826" stroke="#38bdf8" stroke-width="2"/>
+          <text x="740" y="221" fill="#e6edf7" font-size="12" font-weight="700" text-anchor="middle">DEVICE_ADDRESS</text>
+          <text x="740" y="237" fill="#93a3bd" font-size="11" text-anchor="middle">(BDA) flag set?</text>
+
+          <!-- BDA Yes -->
+          <line x1="875" y1="224" x2="915" y2="224" stroke="#fb7185" stroke-width="2"/>
+          <line x1="915" y1="224" x2="915" y2="306" stroke="#fb7185" stroke-width="2" marker-end="url(#arr)"/>
+          <text x="900" y="214" fill="#fb7185" font-size="11" font-weight="700">Yes</text>
+
+          <rect x="755" y="308" width="210" height="84" rx="10" fill="#1a2234" stroke="#fb7185" stroke-width="1.8"/>
+          <text x="860" y="330" fill="#fb7185" font-size="12.5" font-weight="700" text-anchor="middle">Pinned to GPU 0</text>
+          <text x="860" y="349" fill="#e6edf7" font-size="11" text-anchor="middle">reserve_device(0, size)</text>
+          <text x="860" y="366" fill="#93a3bd" font-size="11" text-anchor="middle">Driver alloc on GPU 0</text>
+          <text x="860" y="383" fill="#93a3bd" font-size="10.5" text-anchor="middle">OOM -&gt; Host Overflow / Error</text>
+
+          <!-- BDA No -> PlacementPlanner -->
+          <line x1="605" y1="224" x2="490" y2="224" stroke="#34d399" stroke-width="2"/>
+          <line x1="490" y1="224" x2="490" y2="286" stroke="#34d399" stroke-width="2" marker-end="url(#arr-g)"/>
+          <text x="550" y="214" fill="#34d399" font-size="12" font-weight="700">No</text>
+
+          <rect x="345" y="288" width="290" height="58" rx="10" fill="#1a2234" stroke="#34d399" stroke-width="2"/>
+          <text x="490" y="313" fill="#34d399" font-size="13" font-weight="700" text-anchor="middle">PlacementPlanner::plan_and_reserve()</text>
+          <text x="490" y="333" fill="#93a3bd" font-size="11.5" text-anchor="middle">Pass 1: Watermark (90%) -&gt; Pass 2: Hard Cap -&gt; Pass 3: RAM</text>
+
+          <!-- 3 outputs from Planner -->
+          <line x1="400" y1="346" x2="150" y2="412" stroke="#34d399" stroke-width="2" marker-end="url(#arr-g)"/>
+          <line x1="490" y1="346" x2="490" y2="412" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+          <line x1="580" y1="346" x2="810" y2="412" stroke="#fbbf24" stroke-width="2" marker-end="url(#arr-a)"/>
+
+          <rect x="20" y="414" width="270" height="78" rx="10" fill="#1a2234" stroke="#34d399" stroke-width="1.8"/>
+          <text x="155" y="438" fill="#34d399" font-size="13" font-weight="700" text-anchor="middle">chosen == 0 (GPU 0)</text>
+          <text x="155" y="458" fill="#e6edf7" font-size="11.5" text-anchor="middle">Direct primary driver allocation</text>
+          <text x="155" y="476" fill="#93a3bd" font-size="11" text-anchor="middle">+ VK_EXT_memory_priority (1.0 if &gt;=4 MiB)</text>
+
+          <rect x="335" y="414" width="310" height="78" rx="10" fill="#1a2234" stroke="#38bdf8" stroke-width="1.8"/>
+          <text x="490" y="438" fill="#38bdf8" font-size="13" font-weight="700" text-anchor="middle">chosen &gt; 0 (Secondary GPU 1..N-1)</text>
+          <text x="490" y="458" fill="#e6edf7" font-size="11.5" text-anchor="middle">Alloc on secondary_mgr, return synthetic handle</text>
+          <text x="490" y="476" fill="#93a3bd" font-size="11" text-anchor="middle">Sets has_secondary_allocs = true</text>
+
+          <rect x="690" y="414" width="270" height="78" rx="10" fill="#1a2234" stroke="#fbbf24" stroke-width="1.8"/>
+          <text x="825" y="438" fill="#fbbf24" font-size="13" font-weight="700" text-anchor="middle">chosen == -1 (Host Overflow)</text>
+          <text x="825" y="458" fill="#e6edf7" font-size="11.5" text-anchor="middle">Largest non-DEVICE_LOCAL host heap</text>
+          <text x="825" y="476" fill="#93a3bd" font-size="11" text-anchor="middle">Bounded by MemAvailable - OS reserve</text>
+        </svg>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Interactive Placement Simulator (2× 16 GiB Pool)</h2>
+      <div class="sim-controls">
+        <label>
+          Workload Size: <strong id="simModelVal" style="color:var(--text)">24 GiB</strong>
+          <input id="simModel" type="range" min="2" max="44" step="1" value="24" oninput="updateSim()" />
+        </label>
+        <label>
+          GPU Watermark: <strong id="simWmVal" style="color:var(--text)">90% (14.4 GiB/GPU)</strong>
+          <input id="simWm" type="range" min="70" max="98" step="1" value="90" oninput="updateSim()" />
+        </label>
+      </div>
+      <div class="grid-3">
+        <div class="stat-box">
+          <div class="label">GPU 0 (16 GiB)</div>
+          <div class="val" id="g0Text">14.4 GiB</div>
+          <div class="bar-track"><div id="g0Bar" class="bar-fill" style="background:var(--green);width:90%"></div></div>
+        </div>
+        <div class="stat-box">
+          <div class="label">GPU 1 (16 GiB)</div>
+          <div class="val" id="g1Text">9.6 GiB</div>
+          <div class="bar-track"><div id="g1Bar" class="bar-fill" style="background:var(--accent);width:60%"></div></div>
+        </div>
+        <div class="stat-box">
+          <div class="label">Host RAM Overflow</div>
+          <div class="val" id="hText">0.0 GiB</div>
+          <div class="bar-track"><div id="hBar" class="bar-fill" style="background:var(--amber);width:0%"></div></div>
+        </div>
+      </div>
+      <p id="simNote" style="margin:12px 0 0;color:var(--muted);font-size:0.88rem"></p>
+    </div>
+  </section>
+
+  <!-- TAB 3: DISPATCH & TRANSFER -->
+  <section id="tab-dispatch" class="panel">
+    <div class="card">
+      <h2>Compute Dispatch Routing &amp; Cross-GPU Transfer Pipeline</h2>
+      <p>
+        When all buffers live on GPU 0 (<code>!has_secondary_allocs</code>), command recording and queue submission take a <strong>zero-lock fast path</strong> directly to the driver. Once secondary allocations exist, <code>vkpool</code> groups consecutive dispatches by their highest weighted buffer residency (10× gravity for pinned weights), caches shadow copies lazily, and transfers only small mismatched activations over <code>dma-buf</code> P2P or pipelined staging rings.
+      </p>
+      <div class="svg-wrap">
+        <svg viewBox="0 0 980 430" width="980" height="430" xmlns="http://www.w3.org/2000/svg">
+          <rect x="20" y="20" width="240" height="58" rx="10" fill="#1a2234" stroke="#38bdf8" stroke-width="2"/>
+          <text x="140" y="45" fill="#e6edf7" font-size="13.5" font-weight="700" text-anchor="middle">vkCmdDispatch / vkQueueSubmit</text>
+          <text x="140" y="64" fill="#93a3bd" font-size="11.5" text-anchor="middle">get_device_state() via TLS cache</text>
+
+          <line x1="260" y1="49" x2="328" y2="49" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+
+          <polygon points="440,14 550,49 440,84 330,49" fill="#121826" stroke="#818cf8" stroke-width="2"/>
+          <text x="440" y="45" fill="#e6edf7" font-size="12" font-weight="700" text-anchor="middle">has_secondary</text>
+          <text x="440" y="61" fill="#e6edf7" font-size="12" font-weight="700" text-anchor="middle">_allocs?</text>
+
+          <!-- Fast path -->
+          <line x1="550" y1="49" x2="658" y2="49" stroke="#34d399" stroke-width="2" marker-end="url(#arr-g)"/>
+          <text x="602" y="40" fill="#34d399" font-size="12" font-weight="700" text-anchor="middle">False</text>
+          <rect x="660" y="18" width="300" height="62" rx="10" fill="#1a2234" stroke="#34d399" stroke-width="2"/>
+          <text x="810" y="44" fill="#34d399" font-size="13.5" font-weight="700" text-anchor="middle">Zero-Overhead Fast Path</text>
+          <text x="810" y="64" fill="#93a3bd" font-size="11.5" text-anchor="middle">Direct forward to dstate-&gt;next.* (0 locks, 0 allocs)</text>
+
+          <!-- Multi-GPU path -->
+          <line x1="440" y1="84" x2="440" y2="128" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+          <text x="462" y="110" fill="#38bdf8" font-size="12" font-weight="700">True</text>
+
+          <rect x="275" y="130" width="330" height="64" rx="10" fill="#1a2234" stroke="#818cf8" stroke-width="2"/>
+          <text x="440" y="155" fill="#e6edf7" font-size="13.5" font-weight="700" text-anchor="middle">DispatchRouter::choose_device()</text>
+          <text x="440" y="175" fill="#93a3bd" font-size="11.5" text-anchor="middle">Score = sum(bytes * (pinned_weight ? 10 : 1))</text>
+
+          <line x1="360" y1="194" x2="180" y2="248" stroke="#34d399" stroke-width="2" marker-end="url(#arr-g)"/>
+          <line x1="520" y1="194" x2="700" y2="248" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+
+          <!-- GPU 0 batch -->
+          <rect x="20" y="250" width="320" height="72" rx="10" fill="#1a2234" stroke="#34d399" stroke-width="1.8"/>
+          <text x="180" y="275" fill="#34d399" font-size="13" font-weight="700" text-anchor="middle">GPU 0 Batch (primary_submit_one_shot)</text>
+          <text x="180" y="295" fill="#e6edf7" font-size="11.5" text-anchor="middle">Batch consecutive GPU 0 ops + pipeline barriers</text>
+          <text x="180" y="312" fill="#93a3bd" font-size="11" text-anchor="middle">Materialize any stale input on GPU 0 first</text>
+
+          <!-- Secondary batch -->
+          <rect x="520" y="250" width="440" height="72" rx="10" fill="#1a2234" stroke="#38bdf8" stroke-width="1.8"/>
+          <text x="740" y="275" fill="#38bdf8" font-size="13" font-weight="700" text-anchor="middle">Secondary Batch (execute_secondary_dispatch_batch)</text>
+          <text x="740" y="295" fill="#e6edf7" font-size="11.5" text-anchor="middle">Cached mirrored pipeline + double-buffered ring_cmds/fences</text>
+          <text x="740" y="312" fill="#93a3bd" font-size="11" text-anchor="middle">Updates latest_valid_device lazily (no eager write-back)</text>
+
+          <!-- Transfer engine bar -->
+          <line x1="740" y1="322" x2="740" y2="352" stroke="#fbbf24" stroke-width="2" marker-end="url(#arr-a)"/>
+          <line x1="180" y1="322" x2="180" y2="352" stroke="#fbbf24" stroke-width="2" marker-end="url(#arr-a)"/>
+
+          <rect x="20" y="354" width="940" height="60" rx="10" fill="#121826" stroke="#fbbf24" stroke-width="2"/>
+          <text x="490" y="379" fill="#fbbf24" font-size="13.5" font-weight="700" text-anchor="middle">TransferEngine — Cross-GPU Activation Staging</text>
+          <text x="490" y="400" fill="#e6edf7" font-size="12" text-anchor="middle">1) Linux dma-buf P2P Ring   -&gt;   2) VK_EXT_external_memory_host Zero-Copy DMA   -&gt;   3) Pipelined Pinned Host Ring (per-ring VkCommandPool)</text>
+        </svg>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h3>TensorParallelEngine (Cached All-Reduce)</h3>
+        <p style="font-size:0.9rem;color:var(--muted)">
+          For explicit multi-GPU tensor parallelism via <code>libvkpool_core.so</code>, each GPU holds a dedicated transfer <code>VkCommandPool</code> with pre-recorded download/upload command buffers cached per tensor handle, persistent worker threads (spin-then-sleep C++20 <code>atomic::wait</code>), and fused 2-GPU <code>Sum</code>/<code>Mean</code>/<code>Max</code> reductions in persistently mapped <code>HOST_CACHED</code> memory.
+        </p>
+      </div>
+      <div class="card">
+        <h3>TieredPrefetcher &amp; SparseVirtualBuffer</h3>
+        <p style="font-size:0.9rem;color:var(--muted)">
+          Supports asynchronous background RAM-to-VRAM prefetching with LRU eviction for Mixture-of-Experts (MoE) layers, sparse virtual buffers spanning multiple physical GPUs, and an optional TCP transport (<code>NetPoolServer</code>/<code>NetPoolClient</code>) for multi-node homelab pooling.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: CODEBASE TREE -->
+  <section id="tab-tree" class="panel">
+    <div class="grid-2">
+      <div class="card">
+        <h2>Interactive Repository Tree</h2>
+        <p style="font-size:0.85rem;color:var(--muted);margin-top:0">Click any folder to expand/collapse, or click a file to inspect its role.</p>
+        <div class="tree" id="repoTree"></div>
+      </div>
+      <div class="card">
+        <h2 id="detailTitle">Select a file or directory</h2>
+        <p id="detailPath" style="font-family:monospace;color:var(--accent);font-size:0.85rem;margin-top:0"></p>
+        <p id="detailDesc" style="color:var(--muted)">Click any node in the repository tree on the left to inspect its responsibilities, key classes, and interactions.</p>
+        <h3>Licensing Summary</h3>
+        <ul style="color:var(--muted);font-size:0.88rem;padding-left:18px">
+          <li><strong>vkpool</strong>: MIT License (<code>LICENSE</code>), matching Mesa conventions.</li>
+          <li><strong>Khronos Vulkan Headers &amp; Loader</strong>: Apache-2.0 / MIT.</li>
+          <li><strong>Mesa / RADV</strong>: MIT License.</li>
+          <li><strong>Optional shader tools &amp; Python/Tk GUI</strong>: BSD-3-Clause / Apache-2.0 / PSF-2.0 (see <code>THIRD_PARTY_NOTICES.md</code>).</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span>vkpool — Application-Agnostic Linux Vulkan Multi-GPU Unified VRAM Pool</span>
+    <span>MIT License &middot; Vulkan is a registered trademark of the Khronos Group Inc.</span>
+  </footer>
+</div>
+
+<script>
+  function toggleTheme() {
+    const html = document.documentElement;
+    html.setAttribute('data-theme', html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+  }
+
+  document.querySelectorAll('nav.tabs button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('nav.tabs button').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('section.panel').forEach(p => p.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+    });
+  });
+
+  function updateSim() {
+    const total = Number(document.getElementById('simModel').value);
+    const wm = Number(document.getElementById('simWm').value) / 100;
+    const cap = 16;
+    const wmCap = cap * wm;
+    document.getElementById('simModelVal').textContent = total + ' GiB';
+    document.getElementById('simWmVal').textContent = Math.round(wm * 100) + '% (' + wmCap.toFixed(1) + ' GiB/GPU)';
+
+    let rem = total;
+    let g0 = Math.min(rem, wmCap); rem -= g0;
+    let g1 = Math.min(rem, wmCap); rem -= g1;
+    // Pass 2: hard cap before host spill
+    if (rem > 0) { const add0 = Math.min(rem, cap - g0); g0 += add0; rem -= add0; }
+    if (rem > 0) { const add1 = Math.min(rem, cap - g1); g1 += add1; rem -= add1; }
+    const host = rem;
+
+    document.getElementById('g0Text').textContent = g0.toFixed(1) + ' / 16 GiB';
+    document.getElementById('g1Text').textContent = g1.toFixed(1) + ' / 16 GiB';
+    document.getElementById('hText').textContent = host.toFixed(1) + ' GiB';
+    document.getElementById('g0Bar').style.width = (g0 / cap * 100).toFixed(1) + '%';
+    document.getElementById('g1Bar').style.width = (g1 / cap * 100).toFixed(1) + '%';
+    document.getElementById('hBar').style.width = Math.min(100, (host / 16 * 100)).toFixed(1) + '%';
+
+    let note = '';
+    if (g1 === 0 && host === 0) {
+      note = 'Fits completely on GPU 0: vkpool stays on the zero-lock single-GPU fast path with zero PCIe crossings.';
+    } else if (host === 0) {
+      note = 'Spills cleanly across GPU 0 -> GPU 1: weights stay pinned per card and activations cross PCIe once at the card boundary.';
+    } else {
+      note = 'Exceeds 32 GiB combined VRAM: overflow spills safely to non-DEVICE_LOCAL host system RAM bounded by MemAvailable minus OS reserve.';
+    }
+    document.getElementById('simNote').textContent = note;
+  }
+  updateSim();
+
+  const TREE_DATA = [
+    {
+      name: 'include/vkpool/', tag: 'Public Headers', open: true,
+      desc: 'Public C99 ABI and C++20 headers for embedding libvkpool_core.so directly into engines or language bindings.',
+      children: [
+        { name: 'vkpool.h', tag: 'C99 ABI', desc: 'C-ABI context creation, buffer allocation/upload/download, SPIR-V dispatch, and telemetry structs.' },
+        { name: 'device_manager.hpp', tag: 'Core', desc: 'Physical/logical GPU discovery, dedicated compute/transfer queues, dma-buf P2P probing, and memory-type helpers.' },
+        { name: 'memory_allocator.hpp', tag: 'Core', desc: 'PlacementPlanner (sequential watermark, least-used, round-robin, explicit reserve_device, host-RAM OOM guard).' },
+        { name: 'dispatch_router.hpp', tag: 'Core', desc: 'Weight-pinned compute dispatch scoring with 10x gravity for large/pinned weight tensors.' },
+        { name: 'transfer_engine.hpp', tag: 'Core', desc: 'Persistent dma-buf P2P channels, VK_EXT_external_memory_host zero-copy DMA, and per-ring pipelined staging rings.' },
+        { name: 'tensor_parallel.hpp', tag: 'Tier 2', desc: 'ShardedTensor, parallel SPIR-V dispatch, cached pre-recorded All-Reduce command buffers, and persistent worker pool.' },
+        { name: 'tiered_prefetcher.hpp', tag: 'Tier 3', desc: 'Async RAM-to-VRAM expert/layer prefetcher with LRU cache eviction.' },
+        { name: 'sparse_buffer.hpp', tag: 'Tier 4', desc: 'Single virtual buffer backed by memory pages distributed across multiple GPUs.' },
+        { name: 'net_transport.hpp', tag: 'Tier 4', desc: 'TCP remote pool server/client (NetPoolServer / NetPoolClient) for multi-machine pooling.' }
+      ]
+    },
+    {
+      name: 'src/layer/', tag: 'Vulkan Implicit Layer', open: true,
+      desc: 'Transparent Khronos Vulkan implicit layer exposing N GPUs as 1 unified VkPhysicalDevice.',
+      children: [
+        { name: 'vk_layer_vkpool.cpp', tag: 'Layer', desc: 'Full dispatch table hooks, lock-free TLS dispatch cache, zero-overhead GPU 0 fast path, cross-GPU command replay, shadow caching, and PID telemetry.' },
+        { name: 'VkLayer_vkpool.json.in', tag: 'Manifest', desc: 'Khronos implicit layer manifest template (disable_environment: VKPOOL_DISABLE).' }
+      ]
+    },
+    {
+      name: 'src/core/', tag: 'Engine Implementation', open: false,
+      desc: 'C++20 implementation of libvkpool_core.so.',
+      children: [
+        { name: 'device_manager.cpp', tag: 'Core', desc: 'Vulkan instance/device setup, simulated multi-GPU slicing for CI, memory type classification.' },
+        { name: 'memory_allocator.cpp', tag: 'Core', desc: 'Watermark/hard-cap placement, /proc/meminfo MemAvailable guard, reserve_device/release accounting.' },
+        { name: 'transfer_engine.cpp', tag: 'Core', desc: 'Per-ring VkCommandPool staging rings, dma-buf P2P channels, and overlapped copy loops.' },
+        { name: 'dispatch_router.cpp', tag: 'Core', desc: 'Weighted byte-residency scoring for compute dispatches.' },
+        { name: 'pool_engine.cpp', tag: 'Core', desc: 'High-level VirtualBuffer manager, slab suballocator, pipeline cache, and command batching.' },
+        { name: 'tensor_parallel.cpp', tag: 'Tier 2', desc: 'Parallel shard uploads/broadcasts, cached All-Reduce command buffers, fused 2-GPU reductions.' },
+        { name: 'tiered_prefetcher.cpp', tag: 'Tier 3', desc: 'Background DMA prefetch worker and LRU eviction.' },
+        { name: 'net_transport.cpp', tag: 'Tier 4', desc: 'Threaded TCP framing server/client with safe shutdown joining and aligned SPIR-V handling.' }
+      ]
+    },
+    {
+      name: 'src/cli/ & src/gui/', tag: 'Tools & Daemon', open: false,
+      desc: 'User-facing CLI, background daemon, and optional Tkinter Control Center.',
+      children: [
+        { name: 'src/cli/vkpool_cli.cpp', tag: 'CLI', desc: 'Subcommands: info, bench, bench-toks, run, daemon, config.' },
+        { name: 'src/gui/vkpool_gui.py', tag: 'GUI', desc: 'Tkinter UI for live VRAM/telemetry view, allowlist/denylist editing, and log inspection.' },
+        { name: 'systemd/vkpool.service', tag: 'Service', desc: 'User systemd unit managing the implicit layer symlink and background daemon.' }
+      ]
+    },
+    {
+      name: 'tests/', tag: '9 CTest Suites', open: false,
+      desc: 'Unit, integration, E2E implicit-layer, fuzz, and mutation test suites (verified under Release + ASan/UBSan).',
+      children: [
+        { name: 'test_allocator_and_router.cpp', tag: 'Unit', desc: 'Sequential watermark, host-RAM guard, and weight-gravity dispatch routing tests.' },
+        { name: 'test_core_vulkan.cpp', tag: 'Integration', desc: 'Multi-GPU allocation, staging, and SPIR-V compute verification.' },
+        { name: 'test_tier2_pipeline_and_tp.cpp', tag: 'Tier 2', desc: 'Pipeline overlap and TensorParallel Sum/Mean/Max All-Reduce tests.' },
+        { name: 'test_tier3_prefetcher.cpp', tag: 'Tier 3', desc: 'Async prefetch hits and LRU eviction under tight VRAM budget.' },
+        { name: 'test_tier4_sparse_and_net.cpp', tag: 'Tier 4', desc: 'SparseVirtualBuffer and TCP NetPoolServer/NetPoolClient round-trip tests.' },
+        { name: 'test_layer_e2e.cpp', tag: 'E2E', desc: 'End-to-end Vulkan layer tests: unified VRAM, cross-GPU compute, timeline semaphores, config parsing, bypass.' },
+        { name: 'test_fuzz_vkpool.cpp', tag: 'Fuzz', desc: 'Randomized stress testing of allocator, router, and transfer paths.' }
+      ]
+    }
+  ];
+
+  function renderTree(nodes, parentPath = '') {
+    const ul = document.createElement('ul');
+    nodes.forEach(node => {
+      const li = document.createElement('li');
+      const hasChildren = node.children && node.children.length > 0;
+      if (hasChildren && !node.open) li.classList.add('collapsed');
+
+      const row = document.createElement('div');
+      row.className = 'tree-node';
+      row.innerHTML =
+        '<span class="tree-toggle">' + (hasChildren ? (node.open ? '▾' : '▸') : '•') + '</span>' +
+        '<span class="tree-name">' + node.name + '</span>' +
+        '<span class="tree-tag">' + node.tag + '</span>';
+
+      row.addEventListener('click', () => {
+        document.querySelectorAll('.tree-node').forEach(n => n.classList.remove('selected'));
+        row.classList.add('selected');
+        if (hasChildren) {
+          li.classList.toggle('collapsed');
+          row.querySelector('.tree-toggle').textContent = li.classList.contains('collapsed') ? '▸' : '▾';
+        }
+        document.getElementById('detailTitle').textContent = node.name;
+        document.getElementById('detailPath').textContent = parentPath + node.name;
+        document.getElementById('detailDesc').textContent = node.desc;
+      });
+
+      li.appendChild(row);
+      if (hasChildren) li.appendChild(renderTree(node.children, parentPath + node.name));
+      ul.appendChild(li);
+    });
+    return ul;
+  }
+
+  document.getElementById('repoTree').appendChild(renderTree(TREE_DATA));
+</script>
+</body>
+</html>
